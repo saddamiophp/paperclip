@@ -120,6 +120,8 @@ export function WorkflowDesigner() {
   const [pan, setPan] = useState({ x: 24, y: 24 });
   const [notice, setNotice] = useState("Changes are unsaved until you save this draft.");
   const [savedWorkflowId, setSavedWorkflowId] = useState<string | null>(null);
+  const [isLoadingWorkflow, setIsLoadingWorkflow] = useState(false);
+  const [isSavingWorkflow, setIsSavingWorkflow] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const interactionRef = useRef<Interaction | null>(null);
 
@@ -129,8 +131,9 @@ export function WorkflowDesigner() {
 
   useEffect(() => {
     let cancelled = false;
+    setSavedWorkflowId(null);
+    setIsLoadingWorkflow(Boolean(selectedCompanyId));
     if (!selectedCompanyId) {
-      setSavedWorkflowId(null);
       return;
     }
     async function loadWorkflow() {
@@ -152,6 +155,8 @@ export function WorkflowDesigner() {
         setNotice(`Loaded server workflow version ${latest.version}.`);
       } catch {
         if (!cancelled) setNotice("Unable to load workflows from the server. Check your access and try again.");
+      } finally {
+        if (!cancelled) setIsLoadingWorkflow(false);
       }
     }
     void loadWorkflow();
@@ -213,6 +218,7 @@ export function WorkflowDesigner() {
   }
 
   async function saveDraft() {
+    if (isLoadingWorkflow || isSavingWorkflow) return;
     if (!selectedCompanyId) {
       setNotice("Select an organization before saving this workflow.");
       return;
@@ -228,6 +234,7 @@ export function WorkflowDesigner() {
       nodes: workflow.nodes,
       edges: workflow.edges,
     };
+    setIsSavingWorkflow(true);
     try {
       const saved = savedWorkflowId
         ? await factoryWorkflowsApi.update(selectedCompanyId, savedWorkflowId, {
@@ -240,6 +247,8 @@ export function WorkflowDesigner() {
       setNotice(`Saved to the server as version ${saved.version}.`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to save this workflow to the server.");
+    } finally {
+      setIsSavingWorkflow(false);
     }
   }
 
@@ -430,7 +439,7 @@ export function WorkflowDesigner() {
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setShowJson((value) => !value)}><MousePointer2 className="mr-1.5 h-3.5 w-3.5" />{showJson ? "Hide JSON" : "View JSON"}</Button>
           <Button size="sm" variant="outline" onClick={exportJson}><ArrowDownToLine className="mr-1.5 h-3.5 w-3.5" />Export</Button>
-          <Button size="sm" onClick={saveDraft} disabled={!isValid}><Save className="mr-1.5 h-3.5 w-3.5" />Save draft</Button>
+          <Button size="sm" onClick={saveDraft} disabled={!isValid || isLoadingWorkflow || isSavingWorkflow}><Save className="mr-1.5 h-3.5 w-3.5" />{isLoadingWorkflow ? "Loading…" : isSavingWorkflow ? "Saving…" : "Save draft"}</Button>
         </div>
       </div>
 
