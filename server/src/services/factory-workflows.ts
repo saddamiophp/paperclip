@@ -61,7 +61,7 @@ export function factoryWorkflowService(db: Db) {
           responsibleUserId: userId,
           details: { name: workflow.name, version: 1 },
         });
-        return { ...workflow, definition };
+        return { ...workflow, definition, version: 1 };
       });
     },
 
@@ -143,7 +143,7 @@ export function factoryWorkflowService(db: Db) {
           responsibleUserId: userId,
           details: { name: input.name, version: nextVersion, previousVersion: expectedVersion },
         });
-        return { ...updated, definition };
+        return { ...updated, definition, version: nextVersion };
       });
     },
   };
