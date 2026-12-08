@@ -30,7 +30,7 @@ export function factoryWorkflowRoutes(db: Db) {
       const companyId = z.string().uuid().parse(req.params.companyId);
       assertCompanyAccess(req, companyId);
       assertBoard(req);
-      res.status(201).json(await service.create(companyId, req.actor.userId ?? null, req.body));
+      res.status(201).json(await service.create(companyId, req.actor.type === "board" ? req.actor.userId ?? null : null, req.body));
     },
   );
 
@@ -58,7 +58,7 @@ export function factoryWorkflowRoutes(db: Db) {
       assertCompanyAccess(req, companyId);
       assertBoard(req);
       const { expectedVersion, definition } = req.body;
-      res.json(await service.save(companyId, workflowId, req.actor.userId ?? null, expectedVersion, definition));
+      res.json(await service.save(companyId, workflowId, req.actor.type === "board" ? req.actor.userId ?? null : null, expectedVersion, definition));
     },
   );
 
