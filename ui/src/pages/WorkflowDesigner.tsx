@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent
 import {
   FACTORY_AGENT_ROLES,
   FACTORY_APPROVER_ROLES,
-  factoryWorkflowDefinitionSchema,
   type FactoryWorkflowDefinition,
   type FactoryWorkflowNode,
 } from "@paperclipai/shared";
@@ -25,6 +24,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
+import { factoryWorkflowsApi } from "../api/factory-workflows";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -118,7 +118,8 @@ export function WorkflowDesigner() {
   const [pendingSourceId, setPendingSourceId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 24, y: 24 });
-  const [notice, setNotice] = useState("Changes are local until you save this draft.");
+  const [notice, setNotice] = useState("Changes are unsaved until you save this draft.");
+  const [savedWorkflowId, setSavedWorkflowId] = useState<string | null>(null);
   const [showJson, setShowJson] = useState(false);
   const interactionRef = useRef<Interaction | null>(null);
 
@@ -126,29 +127,36 @@ export function WorkflowDesigner() {
     setBreadcrumbs([{ label: "Workflow Designer" }]);
   }, [setBreadcrumbs]);
 
-  const storageKey = selectedCompanyId ? `paperclip.factory.workflow-draft.${selectedCompanyId}` : null;
-
   useEffect(() => {
-    if (!storageKey || typeof window === "undefined") return;
-    try {
-      const saved = window.localStorage.getItem(storageKey);
-      if (!saved) {
-        setWorkflow(createStarterFactoryWorkflow(makeWorkflowId()));
-        setSelectedNodeId("requirements");
-        setNotice("Loaded a fresh starter workflow for this organization.");
-        return;
-      }
-      const parsed: unknown = JSON.parse(saved);
-      const result = factoryWorkflowDefinitionSchema.safeParse(parsed);
-      if (result.success) {
-        setWorkflow(result.data);
-        setSelectedNodeId(result.data.nodes[0]?.id ?? null);
-        setNotice("Restored your saved local draft.");
-      }
-    } catch {
-      setNotice("The previous local draft could not be read. A fresh sample is loaded.");
+    let cancelled = false;
+    if (!selectedCompanyId) {
+      setSavedWorkflowId(null);
+      return;
     }
-  }, [storageKey]);
+    async function loadWorkflow() {
+      try {
+        const saved = await factoryWorkflowsApi.list(selectedCompanyId);
+        if (cancelled) return;
+        if (saved.length === 0) {
+          setWorkflow(createStarterFactoryWorkflow(makeWorkflowId()));
+          setSavedWorkflowId(null);
+          setSelectedNodeId("requirements");
+          setNotice("Loaded a new starter workflow. Save it to persist it on the server.");
+          return;
+        }
+        const latest = await factoryWorkflowsApi.get(selectedCompanyId, saved[0]!.id);
+        if (cancelled) return;
+        setWorkflow(latest.definition);
+        setSavedWorkflowId(latest.id);
+        setSelectedNodeId(latest.definition.nodes[0]?.id ?? null);
+        setNotice(`Loaded server workflow version ${latest.version}.`);
+      } catch {
+        if (!cancelled) setNotice("Unable to load workflows from the server. Check your access and try again.");
+      }
+    }
+    void loadWorkflow();
+    return () => { cancelled = true; };
+  }, [selectedCompanyId]);
 
   const selectedNode = workflow.nodes.find((node) => node.id === selectedNodeId) ?? null;
   const validationErrors = useMemo(() => validateFactoryWorkflow(workflow), [workflow]);
@@ -204,20 +212,34 @@ export function WorkflowDesigner() {
     }));
   }
 
-  function saveDraft() {
-    if (!storageKey) {
-      setNotice("Select an organization before saving a local draft.");
+  async function saveDraft() {
+    if (!selectedCompanyId) {
+      setNotice("Select an organization before saving this workflow.");
       return;
     }
     if (!isValid) {
       setNotice("Fix the validation issues before saving this draft.");
       return;
     }
+    const definition = {
+      schemaVersion: workflow.schemaVersion,
+      name: workflow.name,
+      description: workflow.description,
+      nodes: workflow.nodes,
+      edges: workflow.edges,
+    };
     try {
-      window.localStorage.setItem(storageKey, JSON.stringify(workflow, null, 2));
-      setNotice("Draft saved in this browser for the selected organization.");
-    } catch {
-      setNotice("Unable to save this draft in browser storage.");
+      const saved = savedWorkflowId
+        ? await factoryWorkflowsApi.update(selectedCompanyId, savedWorkflowId, {
+            expectedVersion: workflow.version,
+            definition,
+          })
+        : await factoryWorkflowsApi.create(selectedCompanyId, definition);
+      setWorkflow(saved.definition);
+      setSavedWorkflowId(saved.id);
+      setNotice(`Saved to the server as version ${saved.version}.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Unable to save this workflow to the server.");
     }
   }
 
