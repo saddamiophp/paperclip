@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { factoryWorkflowDefinitionSchema } from "./factory-workflows.js";
+import { factoryWorkflowDefinitionSchema, type FactoryWorkflowDefinition } from "./factory-workflows.js";
 
-const validWorkflow = {
+const validWorkflow: FactoryWorkflowDefinition = {
   schemaVersion: 1,
   workflowId: "6b89f55e-f57e-44d6-a7dd-7dfc29b3e1a1",
   name: "Idea to approved delivery plan",
@@ -59,7 +59,9 @@ describe("factoryWorkflowDefinitionSchema", () => {
 
   it("rejects agent tasks without bounded retry configuration", () => {
     const input = structuredClone(validWorkflow);
-    input.nodes[2].config.retry.maxAttempts = 6;
+    const agentTask = input.nodes.find((node) => node.id === "requirements");
+    if (!agentTask || agentTask.type !== "agent_task") throw new Error("Agent task fixture is missing");
+    agentTask.config.retry.maxAttempts = 6;
     expect(factoryWorkflowDefinitionSchema.safeParse(input).success).toBe(false);
   });
 });
