@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { factoryWorkflowDefinitionSchema, type FactoryWorkflowDefinition } from "./factory-workflows.js";
+import { createFactoryWorkflowSchema, factoryWorkflowDefinitionSchema, type FactoryWorkflowDefinition } from "./factory-workflows.js";
 
 const validWorkflow: FactoryWorkflowDefinition = {
   schemaVersion: 1,
@@ -25,6 +25,13 @@ const validWorkflow: FactoryWorkflowDefinition = {
 describe("factoryWorkflowDefinitionSchema", () => {
   it("accepts a versioned graph with a conditional branch and approval node", () => {
     expect(factoryWorkflowDefinitionSchema.safeParse(validWorkflow).success).toBe(true);
+  });
+
+  it("applies graph validation to workflow creation payloads", () => {
+    const { workflowId: _workflowId, version: _version, ...input } = validWorkflow;
+    expect(createFactoryWorkflowSchema.safeParse(input).success).toBe(true);
+    input.edges[1].label = "invalid";
+    expect(createFactoryWorkflowSchema.safeParse(input).success).toBe(false);
   });
 
   it("rejects duplicate node identifiers", () => {
