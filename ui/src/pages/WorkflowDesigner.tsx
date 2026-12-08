@@ -4,7 +4,6 @@ import {
   FACTORY_APPROVER_ROLES,
   factoryWorkflowDefinitionSchema,
   type FactoryWorkflowDefinition,
-  type FactoryWorkflowEdge,
   type FactoryWorkflowNode,
 } from "@paperclipai/shared";
 import {
@@ -108,7 +107,6 @@ export function WorkflowDesigner() {
   const [pan, setPan] = useState({ x: 24, y: 24 });
   const [notice, setNotice] = useState("Changes are local until you save this draft.");
   const [showJson, setShowJson] = useState(false);
-  const canvasRef = useRef<HTMLDivElement>(null);
   const interactionRef = useRef<Interaction | null>(null);
 
   useEffect(() => {
@@ -385,7 +383,7 @@ export function WorkflowDesigner() {
           <div className="flex items-center gap-2">
             <Workflow className="h-5 w-5 text-primary" />
             <h1 className="text-lg font-semibold">Workflow Designer</h1>
-            <Badge variant={isValid ? "success" : "warning"}>{isValid ? "Valid graph" : `${validationErrors.length} issues`}</Badge>
+            <Badge variant="outline" className={isValid ? "border-emerald-500/40 text-emerald-600" : "border-amber-500/40 text-amber-600"}>{isValid ? "Valid graph" : `${validationErrors.length} issues`}</Badge>
           </div>
           <p className="mt-1 text-sm text-muted-foreground">Build an agent workflow visually. Drag nodes, connect steps and configure approvals.</p>
         </div>
@@ -441,7 +439,6 @@ export function WorkflowDesigner() {
           </aside>
 
           <div
-            ref={canvasRef}
             className="relative min-h-[520px] overflow-hidden bg-[radial-gradient(var(--border)_0.8px,transparent_0.8px)] [background-size:20px_20px] xl:min-h-[620px]"
             onPointerDown={beginPan}
             onPointerMove={movePointer}
