@@ -93,6 +93,19 @@ function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function parseConditionValue(input: string): string | number | boolean | null {
+  if (input.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (parsed === null || typeof parsed === "string" || typeof parsed === "number" || typeof parsed === "boolean") {
+      return parsed;
+    }
+  } catch {
+    // Plain text is a valid string comparison value.
+  }
+  return input;
+}
+
 function makeWorkflowId(): string {
   return globalThis.crypto?.randomUUID?.() ?? "6b89f55e-f57e-44d6-a7dd-7dfc29b3e1a1";
 }
@@ -351,7 +364,7 @@ export function WorkflowDesigner() {
             </label>
             <label className="block space-y-1.5 text-xs text-muted-foreground">
               Compare value
-              <input className={fieldClass} value={node.config.value == null ? "" : String(node.config.value)} onChange={(event) => updateSelectedNode((current) => current.type === "condition" ? { ...current, config: { ...current.config, value: event.target.value } } : current)} />
+              <input className={fieldClass} value={node.config.value == null ? "" : String(node.config.value)} onChange={(event) => updateSelectedNode((current) => current.type === "condition" ? { ...current, config: { ...current.config, value: parseConditionValue(event.target.value) } } : current)} />
             </label>
           </>
         );
