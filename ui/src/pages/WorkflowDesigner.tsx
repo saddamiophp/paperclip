@@ -119,7 +119,12 @@ export function WorkflowDesigner() {
     if (!storageKey || typeof window === "undefined") return;
     try {
       const saved = window.localStorage.getItem(storageKey);
-      if (!saved) return;
+      if (!saved) {
+        setWorkflow(createStarterFactoryWorkflow(makeWorkflowId()));
+        setSelectedNodeId("requirements");
+        setNotice("Loaded a fresh starter workflow for this organization.");
+        return;
+      }
       const parsed: unknown = JSON.parse(saved);
       const result = factoryWorkflowDefinitionSchema.safeParse(parsed);
       if (result.success) {
@@ -244,7 +249,7 @@ export function WorkflowDesigner() {
   }
 
   function beginPan(event: PointerEvent<HTMLDivElement>) {
-    if (event.target !== event.currentTarget) return;
+    if ((event.target as HTMLElement).closest("[data-node-card]")) return;
     interactionRef.current = {
       kind: "pan",
       startX: event.clientX,
@@ -478,7 +483,7 @@ export function WorkflowDesigner() {
                 <div
                   key={node.id}
                   data-node-card
-                  role="button"
+                  role="group"
                   tabIndex={0}
                   aria-label={`${NODE_TITLES[node.type]} node ${node.id}`}
                   onClick={() => setSelectedNodeId(node.id)}
