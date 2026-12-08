@@ -242,7 +242,7 @@ export const factoryWorkflowDefinitionSchema = factoryWorkflowGraphSchema.superR
   }
 });
 
-export const createFactoryWorkflowSchema = factoryWorkflowGraphSchema.omit({
+export const createFactoryWorkflowSchema = factoryWorkflowDefinitionSchema.omit({
   workflowId: true,
   version: true,
 });
