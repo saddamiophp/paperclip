@@ -52,6 +52,32 @@ describe("factoryWorkflowDefinitionSchema", () => {
     expect(factoryWorkflowDefinitionSchema.safeParse(input).success).toBe(false);
   });
 
+  it("accepts parallel branches that converge through a join node", () => {
+    const input: FactoryWorkflowDefinition = {
+      schemaVersion: 1,
+      workflowId: "2bd7d8c7-cb32-4b21-9ac5-9cb6b2c5e67b",
+      name: "Parallel implementation",
+      version: 1,
+      nodes: [
+        { id: "start", type: "trigger", position: { x: 0, y: 0 }, config: { triggerType: "manual" } },
+        { id: "parallel", type: "parallel", position: { x: 200, y: 0 }, config: {} },
+        { id: "frontend", type: "agent_task", position: { x: 420, y: -100 }, config: { role: "developer", instructions: "Implement the frontend", retry: { maxAttempts: 2, initialBackoffMs: 500 } } },
+        { id: "backend", type: "agent_task", position: { x: 420, y: 100 }, config: { role: "developer", instructions: "Implement the backend", retry: { maxAttempts: 2, initialBackoffMs: 500 } } },
+        { id: "join", type: "join", position: { x: 640, y: 0 }, config: { joinPolicy: "all" } },
+        { id: "done", type: "end", position: { x: 840, y: 0 }, config: { outcome: "completed" } },
+      ],
+      edges: [
+        { id: "start-parallel", source: "start", target: "parallel" },
+        { id: "parallel-frontend", source: "parallel", target: "frontend" },
+        { id: "parallel-backend", source: "parallel", target: "backend" },
+        { id: "frontend-join", source: "frontend", target: "join" },
+        { id: "backend-join", source: "backend", target: "join" },
+        { id: "join-done", source: "join", target: "done" },
+      ],
+    };
+    expect(factoryWorkflowDefinitionSchema.safeParse(input).success).toBe(true);
+  });
+
   it("rejects cycles so retries remain bounded node policies", () => {
     const input = structuredClone(validWorkflow);
     input.edges.push({ id: "cycle", source: "done", target: "start" });
