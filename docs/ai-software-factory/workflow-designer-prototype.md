@@ -1,6 +1,6 @@
 # Workflow Designer — Prototype 1
 
-Status: graph contract prototype
+Status: graph contract and local UI prototype implemented
 Branch: feature/ai-software-factory
 
 ## Scope
@@ -40,13 +40,28 @@ Prototype 1 defines the serialized workflow graph and validates its structural s
 - A workflow version must be immutable once executions reference it. Editing creates a new version.
 - No arbitrary JavaScript expression is accepted for condition evaluation. Version 1 uses a closed operator set.
 
-## Not implemented in this prototype
+## Prototype 2 — Workflow Designer UI
 
-- Workflow persistence and migrations.
-- Workflow Designer canvas UI and drag/drop.
-- Node execution state machine, leases and resume.
+Implemented in the Paperclip UI:
+
+- Company-scoped `/workflows` route and sidebar navigation.
+- Node library with click-to-add and native drag/drop onto the canvas.
+- Move nodes by dragging; pan the canvas and zoom with controls.
+- Connect nodes through input/output handles; conditional branches are labelled yes/no.
+- Configure trigger, agent role/instructions/retry policy, approver, condition, join policy and end outcome.
+- Inspect and remove connections; delete nodes and their attached edges.
+- Validate the graph with the shared versioned schema and show validation issues.
+- Save a valid draft in browser local storage, scoped by selected company.
+- Inspect the serialized graph and export it as JSON.
+- No new graph-editor dependency was added; the first UI prototype uses React, pointer interactions and SVG edges.
+
+## Not implemented yet
+
+- Server-side workflow persistence, immutable revision history and migrations.
+- Cross-device draft sync.
+- Node execution state machine, leases, retries at runtime and resume.
 - Paperclip issue/heartbeat/approval dispatch.
-- Live execution events.
+- Live execution events and execution visualization.
 - Command Center.
 - Local build, typecheck and test execution.
 
