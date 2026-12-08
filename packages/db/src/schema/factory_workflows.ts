@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { check, foreignKey, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import type { FactoryWorkflowDefinition } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 
@@ -40,6 +40,11 @@ export const factoryWorkflowVersions = pgTable(
   (table) => ({
     workflowVersionUq: uniqueIndex("factory_workflow_versions_workflow_version_uq").on(table.workflowId, table.version),
     companyWorkflowIdx: index("factory_workflow_versions_company_workflow_idx").on(table.companyId, table.workflowId, table.version),
+    workflowFk: foreignKey({
+      name: "factory_workflow_versions_workflow_fk",
+      columns: [table.companyId, table.workflowId],
+      foreignColumns: [factoryWorkflows.companyId, factoryWorkflows.id],
+    }).onDelete("cascade"),
     versionCheck: check("factory_workflow_versions_version_check", sql`${table.version} >= 1`),
     schemaVersionCheck: check("factory_workflow_versions_schema_version_check", sql`${table.schemaVersion} >= 1`),
   }),
