@@ -1,11 +1,11 @@
 # Workflow Designer — Prototype 1
 
-Status: graph contract and local UI prototype implemented
+Status: graph contract, visual editor and server-side versioned draft persistence implemented
 Branch: feature/ai-software-factory
 
 ## Scope
 
-Prototype 1 defines the serialized workflow graph and validates its structural safety. It does not yet persist workflows, render a canvas, dispatch agents, or execute approvals.
+The first implementation defines the serialized workflow graph, validates its structural safety, renders the visual editor, and persists immutable draft revisions through the Paperclip API. It does not yet dispatch agents or execute approvals.
 
 ## Version 1 node types
 
@@ -37,10 +37,11 @@ Prototype 1 defines the serialized workflow graph and validates its structural s
 - Agent tasks carry explicit instructions and bounded retry policy.
 - Approval nodes identify the business role responsible for the decision.
 - The graph schema stores references only; execution must resolve company, project, agent and approval permissions through Paperclip's existing authorization and lifecycle services.
-- A workflow version must be immutable once executions reference it. Editing creates a new version.
+- A workflow version is immutable. Editing appends a new version rather than mutating an existing graph.
 - No arbitrary JavaScript expression is accepted for condition evaluation. Version 1 uses a closed operator set.
+- Workflow creation and updates are board-user only. Reads and list operations require company access.
 
-## Prototype 2 — Workflow Designer UI
+## Workflow Designer UI
 
 Implemented in the Paperclip UI:
 
@@ -51,20 +52,33 @@ Implemented in the Paperclip UI:
 - Configure trigger, agent role/instructions/retry policy, approver, condition, join policy and end outcome.
 - Inspect and remove connections; delete nodes and their attached edges.
 - Validate the graph with the shared versioned schema and show validation issues.
-- Save a valid draft in browser local storage, scoped by selected company.
+- Load and save drafts through the company-scoped Paperclip API; server persistence is shared across browser sessions.
+- Create immutable workflow revisions on each save, with optimistic version checks to prevent overwriting a newer edit.
+- Record workflow creation and revision events in Paperclip's activity log.
 - Inspect the serialized graph and export it as JSON.
 - No new graph-editor dependency was added; the first UI prototype uses React, pointer interactions and SVG edges.
 
+## Persistence API and data model
+
+- `factory_workflows` stores company ownership, display metadata, status and the current revision number.
+- `factory_workflow_versions` stores immutable JSONB graph definitions keyed by workflow and version.
+- Migration `0521_factory_workflow_versions.sql` creates both tables and enforces company/workflow ownership.
+- `GET /companies/:companyId/factory-workflows` lists workflows.
+- `POST /companies/:companyId/factory-workflows` creates a workflow and version 1.
+- `GET /companies/:companyId/factory-workflows/:id` reads the current version; `?version=N` reads a historical revision.
+- `GET /companies/:companyId/factory-workflows/:id/versions` lists revision metadata.
+- `PUT /companies/:companyId/factory-workflows/:id` appends a new immutable revision when `expectedVersion` matches the current version; stale writes return a conflict.
+- The existing prompt-based `workflows` table is intentionally not reused because its current routes are coupled to Experimental Cases.
+
 ## Not implemented yet
 
-- Server-side workflow persistence, immutable revision history and migrations.
-- Cross-device draft sync.
+- Publish/activate lifecycle and approval workflow for activating definitions.
 - Node execution state machine, leases, retries at runtime and resume.
 - Paperclip issue/heartbeat/approval dispatch.
 - Live execution events and execution visualization.
 - Command Center.
-- Local build, typecheck and test execution.
+- Local build, typecheck, migration checks and test execution.
 
 ## Next prototype gate
 
-Validate this schema with the repository's shared package test suite, then prototype the graph editor using the UI's existing React conventions. Select a graph canvas dependency only after the isolated UI prototype demonstrates node placement, edge handles, zoom/pan, keyboard accessibility and graph serialization.
+Run the database migration checks, server/UI typechecks and focused tests in a local checkout. Then implement the deterministic execution state machine against existing Paperclip agents, issues, heartbeat runs and approvals; do not introduce a second agent runtime or Temporal unless a measured recovery gap requires it.
