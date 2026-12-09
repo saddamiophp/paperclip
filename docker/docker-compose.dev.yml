@@ -39,7 +39,7 @@ services:
         corepack enable &&
         pnpm config set store-dir /pnpm/store &&
         pnpm install --frozen-lockfile &&
-        pnpm dev
+        pnpm --filter @paperclipai/server dev:watch
     environment:
       HOST: "0.0.0.0"
       PORT: "3100"
