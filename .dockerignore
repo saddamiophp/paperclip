@@ -62,3 +62,26 @@ tools/experimental
 !packages/paperclip-runner/test/fixtures/copilot-profile-v*-identity.json
 
 !packages/paperclip-runner/test-fixtures/pi-acp/profile-v34-identity.json
+
+
+# Never send host-installed dependencies to Docker
+node_modules
+**/node_modules
+
+# Local package caches
+.pnpm-store
+**/.pnpm-store
+
+# Git metadata
+.git
+
+# Final exclusions: never include host-installed pnpm dependencies
+/node_modules
+/node_modules/**
+**/node_modules
+**/node_modules/**
+/.pnpm-store
+/.pnpm-store/**
+**/.pnpm-store
+**/.pnpm-store/**
+**/.pnpm/**

@@ -261,7 +261,7 @@ export function parseRenderedCatalog(text) {
 
 /** Static staleness check used by the package build. */
 export async function checkAntigravityModelCatalog({ output = ANTIGRAVITY_MODELS_OUTPUT, declarationPath = DISTRIBUTIONS_PATH } = {}) {
-  const text = await readFile(output, "utf8");
+  const text = (await readFile(output, "utf8")).replace(/\r\n/g, "\n");
   const catalog = parseRenderedCatalog(text);
   if (renderAntigravityModelCatalog(catalog) !== text) fail("generated file was edited by hand; regenerate it");
   if (catalog.schema !== SCHEMA) fail("unexpected schema");
