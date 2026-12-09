@@ -123,7 +123,11 @@ const factoryWorkflowGraphSchema = z.object({
   edges: z.array(factoryWorkflowEdgeSchema).max(200),
 }).strict();
 
-export const factoryWorkflowDefinitionSchema = factoryWorkflowGraphSchema.superRefine((workflow, ctx) => {
+type FactoryWorkflowGraphShape = Pick<z.infer<typeof factoryWorkflowGraphSchema>, "nodes" | "edges">;
+
+// Zod 4 forbids .omit() on a refined object, so derived schemas omit first and
+// then apply this same graph validation.
+function validateFactoryWorkflowGraph(workflow: FactoryWorkflowGraphShape, ctx: z.RefinementCtx) {
   const nodeById = new Map<string, z.infer<typeof factoryWorkflowNodeSchema>>();
   const nodeIds = new Set<string>();
   for (const [index, node] of workflow.nodes.entries()) {
@@ -240,12 +244,14 @@ export const factoryWorkflowDefinitionSchema = factoryWorkflowGraphSchema.superR
       ctx.addIssue({ code: "custom", path: ["edges"], message: "Cycles are not supported in workflow version 1; configure bounded retries on task nodes instead" });
     }
   }
-});
+}
 
-export const createFactoryWorkflowSchema = factoryWorkflowDefinitionSchema.omit({
+export const factoryWorkflowDefinitionSchema = factoryWorkflowGraphSchema.superRefine(validateFactoryWorkflowGraph);
+
+export const createFactoryWorkflowSchema = factoryWorkflowGraphSchema.omit({
   workflowId: true,
   version: true,
-});
+}).superRefine(validateFactoryWorkflowGraph);
 
 export type FactoryWorkflowNode = z.infer<typeof factoryWorkflowNodeSchema>;
 export type FactoryWorkflowEdge = z.infer<typeof factoryWorkflowEdgeSchema>;
