@@ -1,0 +1,78 @@
+# Development stack: source is synchronized into a Node container by Compose Watch.
+# Start with:
+#   docker compose -f docker/docker-compose.dev.yml up -d
+# Then keep this running in a second terminal:
+#   docker compose -f docker/docker-compose.dev.yml watch
+# No application image build is required for normal code changes.
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_PASSWORD: ${DEV_POSTGRES_PASSWORD:-paperclip-dev-only}
+      POSTGRES_DB: paperclip
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U paperclip -d paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    volumes:
+      - "${PAPERCLIP_DEV_DB_DATA_DIR:-D:/PaperclipData/dev-postgres}:/var/lib/postgresql/data"
+    networks:
+      - paperclip-dev
+
+  app:
+    image: node:24-trixie-slim
+    working_dir: /workspace
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    command:
+      - sh
+      - -lc
+      - >-
+        corepack enable &&
+        pnpm config set store-dir /pnpm/store &&
+        pnpm install --frozen-lockfile &&
+        pnpm dev
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      DATABASE_URL: "postgres://paperclip:${DEV_POSTGRES_PASSWORD:-paperclip-dev-only}@db:5432/paperclip"
+      PAPERCLIP_MIGRATION_AUTO_APPLY: "true"
+      PAPERCLIP_UI_DEV_MIDDLEWARE: "true"
+      PNPM_HOME: "/pnpm"
+      COREPACK_HOME: "/pnpm/corepack"
+    ports:
+      - "127.0.0.1:${PAPERCLIP_DEV_PORT:-3100}:3100"
+    volumes:
+      - paperclip-dev-node-modules:/workspace/node_modules
+      - paperclip-dev-pnpm-store:/pnpm/store
+    develop:
+      watch:
+        - action: sync
+          path: ..
+          target: /workspace
+          ignore:
+            - .git/
+            - .paperclip/
+            - node_modules/
+            - "**/node_modules/"
+            - docker/.env*
+            - "**/.env"
+            - "**/.env.*"
+    networks:
+      - paperclip-dev
+
+volumes:
+  paperclip-dev-node-modules:
+  paperclip-dev-pnpm-store:
+
+networks:
+  paperclip-dev:
+    driver: bridge
