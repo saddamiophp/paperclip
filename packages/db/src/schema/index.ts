@@ -318,3 +318,5 @@ export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
 
 export { factoryWorkflows, factoryWorkflowVersions } from "./factory_workflows.js";
+
+export { factoryWorkflowExecutions, factoryWorkflowNodeExecutions } from "./factory_workflow_executions.js";
