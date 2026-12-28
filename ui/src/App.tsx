@@ -91,6 +91,9 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const WorkflowDesigner = lazy(() => import("./pages/WorkflowDesigner").then((module) => ({ default: module.WorkflowDesigner })));
+const FactoryProjectWorkflow = lazy(() => import("./pages/FactoryProjectWorkflow").then((module) => ({ default: module.FactoryProjectWorkflow })));
+const FactoryCommandCenter = lazy(() => import("./pages/FactoryCommandCenter").then((module) => ({ default: module.FactoryCommandCenter })));
+const FactoryProject = lazy(() => import("./pages/FactoryProject").then((module) => ({ default: module.FactoryProject })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
@@ -353,6 +356,9 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
       <Route path="workflows" element={<WorkflowDesigner />} />
+      <Route path="factory" element={<FactoryCommandCenter />} />
+      <Route path="factory/projects/:projectId" element={<FactoryProject />} />
+      <Route path="factory/projects/:projectId/workflows/:workflowId" element={<FactoryProjectWorkflow />} />
       <Route
         path="cases"
         element={<CasesExperimentalGate><Cases /></CasesExperimentalGate>}
@@ -837,6 +843,9 @@ export function App() {
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="workflows" element={<UnprefixedBoardRedirect />} />
+          <Route path="factory" element={<UnprefixedBoardRedirect />} />
+          <Route path="factory/projects/:projectId" element={<UnprefixedBoardRedirect />} />
+          <Route path="factory/projects/:projectId/workflows/:workflowId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
           <Route path="cases" element={<UnprefixedBoardRedirect />} />
           <Route path="cases/:caseIdentifier" element={<UnprefixedBoardRedirect />} />

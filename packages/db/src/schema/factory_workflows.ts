@@ -2,12 +2,15 @@ import { sql } from "drizzle-orm";
 import { check, foreignKey, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import type { FactoryWorkflowDefinition } from "@paperclipai/shared";
 import { companies } from "./companies.js";
+import { projects } from "./projects.js";
 
 export const factoryWorkflows = pgTable(
   "factory_workflows",
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** The project this workflow delivers; null for a company template. */
+    projectId: uuid("project_id"),
     name: text("name").notNull(),
     description: text("description"),
     status: text("status").notNull().default("draft"),
@@ -20,6 +23,12 @@ export const factoryWorkflows = pgTable(
   (table) => ({
     companyIdx: index("factory_workflows_company_idx").on(table.companyId, table.updatedAt),
     companyIdUq: uniqueIndex("factory_workflows_company_id_uq").on(table.companyId, table.id),
+    projectIdx: index("factory_workflows_project_idx").on(table.companyId, table.projectId),
+    projectFk: foreignKey({
+      name: "factory_workflows_project_fk",
+      columns: [table.companyId, table.projectId],
+      foreignColumns: [projects.companyId, projects.id],
+    }).onDelete("cascade"),
     statusCheck: check("factory_workflows_status_check", sql`${table.status} in ('draft', 'active', 'archived')`),
     versionCheck: check("factory_workflows_version_check", sql`${table.currentVersion} >= 1`),
   }),

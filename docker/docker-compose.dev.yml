@@ -5,6 +5,11 @@
 #   docker compose -f docker/docker-compose.dev.yml watch
 # No application image build is required for normal code changes.
 
+# Explicit project name: without it Compose names this project after the
+# docker/ directory, the same as docker-compose.factory.yml, and the two
+# stacks would replace each other's containers.
+name: paperclip-dev
+
 services:
   db:
     image: postgres:17-alpine
@@ -39,17 +44,27 @@ services:
         corepack enable &&
         pnpm config set store-dir /pnpm/store &&
         pnpm install --frozen-lockfile &&
+        pnpm --filter @paperclipai/plugin-sdk build &&
         pnpm --filter @paperclipai/server dev:watch
     environment:
       HOST: "0.0.0.0"
-      PORT: "3100"
+      # Listen on the published port: the server rewrites a localhost public
+      # URL to its listen port, so a different container port would make the
+      # browser origin untrusted (INVALID_ORIGIN on sign-in).
+      PORT: "${PAPERCLIP_DEV_PORT:-3101}"
+      # local_trusted mode only binds loopback, which Docker port publishing
+      # cannot reach; run authenticated/private like the factory stack.
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated"
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "private"
+      PAPERCLIP_PUBLIC_URL: "http://localhost:${PAPERCLIP_DEV_PORT:-3101}"
+      BETTER_AUTH_SECRET: "${DEV_BETTER_AUTH_SECRET:-paperclip-dev-secret}"
       DATABASE_URL: "postgres://paperclip:${DEV_POSTGRES_PASSWORD:-paperclip-dev-only}@db:5432/paperclip"
       PAPERCLIP_MIGRATION_AUTO_APPLY: "true"
       PAPERCLIP_UI_DEV_MIDDLEWARE: "true"
       PNPM_HOME: "/pnpm"
       COREPACK_HOME: "/pnpm/corepack"
     ports:
-      - "127.0.0.1:${PAPERCLIP_DEV_PORT:-3100}:3100"
+      - "127.0.0.1:${PAPERCLIP_DEV_PORT:-3101}:${PAPERCLIP_DEV_PORT:-3101}"
     volumes:
       - paperclip-dev-node-modules:/workspace/node_modules
       - paperclip-dev-pnpm-store:/pnpm/store
@@ -58,6 +73,9 @@ services:
         - action: sync
           path: ..
           target: /workspace
+          # Copy the existing checkout when watch starts; without this only
+          # files edited afterwards reach the container.
+          initial_sync: true
           ignore:
             - .git/
             - .paperclip/

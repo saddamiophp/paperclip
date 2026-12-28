@@ -2032,6 +2032,511 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* Dotted background for node-graph canvases (Workflow Designer). */
+@utility canvas-dot-grid {
+  background-image: radial-gradient(var(--border) 0.8px, transparent 0.8px);
+  background-size: 20px 20px;
+}
+
+/* Factory Workflow Designer canvas (React Flow), themed from tokens.
+   Run states: an active step glows with the running-agent hue and its
+   incoming edge flows; done paths are solid; skipped branches fade. */
+.factory-flow {
+  --xy-background-color: transparent;
+  --xy-background-pattern-dots-color-default: var(--border);
+  --xy-edge-stroke-default: var(--muted-foreground);
+  --xy-edge-stroke-width-default: 2;
+  --xy-edge-stroke-selected-default: var(--primary);
+  --xy-connectionline-stroke-default: var(--primary);
+  --xy-connectionline-stroke-width-default: 2;
+  --xy-edge-label-background-color-default: var(--card);
+  --xy-edge-label-color-default: var(--muted-foreground);
+  --xy-node-boxshadow-selected-default: none;
+  --xy-minimap-background-color-default: var(--card);
+  --xy-minimap-mask-background-color-default: color-mix(in oklab, var(--background) 60%, transparent);
+  --xy-minimap-node-background-color-default: var(--muted);
+  --xy-controls-button-background-color-default: var(--card);
+  --xy-controls-button-background-color-hover-default: var(--accent);
+  --xy-controls-button-color-default: var(--foreground);
+  --xy-controls-button-color-hover-default: var(--foreground);
+  --xy-controls-button-border-color-default: var(--border);
+  --xy-controls-box-shadow-default: none;
+}
+.factory-flow .react-flow__controls,
+.factory-flow .factory-minimap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.factory-flow .react-flow__node { cursor: grab; }
+.factory-flow .react-flow__node.dragging { cursor: grabbing; z-index: 10; }
+
+/* Steps: n8n-style tiles with the label underneath; agents are wide cards. */
+@property --factory-spin {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+.factory-node {
+  position: relative;
+  --factory-tone: var(--muted-foreground);
+  animation: factory-node-enter var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+.factory-node[data-run-state="active"] { --factory-tone: var(--status-agent-running); }
+.factory-node[data-run-state="done"] { --factory-tone: var(--status-task-done); }
+.factory-node[data-run-state="failed"] { --factory-tone: var(--destructive); }
+.factory-node[data-run-state="skipped"] { opacity: 0.4; }
+.factory-node-frame {
+  position: relative;
+  isolation: isolate;
+  width: 5.5rem;
+  height: 5.5rem;
+  border-radius: 1.25rem;
+}
+.factory-node[data-shape="agent"] .factory-node-frame { width: 15rem; }
+.factory-node-body {
+  position: relative;
+  height: 100%;
+  border-radius: inherit;
+  border: 2px solid var(--border);
+  background: var(--card);
+  box-shadow: 0 1px 2px color-mix(in oklab, var(--foreground) 8%, transparent);
+  transition:
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-node:hover .factory-node-body { border-color: color-mix(in oklab, var(--foreground) 35%, var(--border)); }
+.factory-node[data-selected] .factory-node-body {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 4px color-mix(in oklab, var(--primary) 18%, transparent);
+}
+.factory-node[data-run-state="done"] .factory-node-body,
+.factory-node[data-run-state="failed"] .factory-node-body { border-color: var(--factory-tone); }
+.factory-flow .react-flow__node.dragging .factory-node-body {
+  transform: scale(1.04);
+  box-shadow: 0 16px 32px color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+
+/* Working step: a light sweeps around its border, with a soft halo. */
+.factory-node[data-run-state="active"] .factory-node-body { border-color: transparent; }
+.factory-node[data-run-state="active"] .factory-node-frame::before,
+.factory-node[data-run-state="active"] .factory-node-frame::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  z-index: -1;
+  border-radius: calc(1.25rem + 3px);
+  background: conic-gradient(
+    from var(--factory-spin),
+    color-mix(in oklab, var(--status-agent-running) 15%, transparent),
+    var(--status-agent-running) 25%,
+    color-mix(in oklab, var(--status-agent-running) 15%, transparent) 50%,
+    var(--status-agent-running) 75%,
+    color-mix(in oklab, var(--status-agent-running) 15%, transparent)
+  );
+  animation: factory-spin 2.4s linear infinite;
+}
+.factory-node[data-run-state="active"] .factory-node-frame::after {
+  inset: -10px;
+  border-radius: calc(1.25rem + 10px);
+  filter: blur(14px);
+  opacity: 0.55;
+  animation: factory-spin 2.4s linear infinite, factory-breathe 1.6s var(--motion-ease-standard) infinite;
+}
+
+.factory-node-avatar {
+  display: flex;
+  height: 2.75rem;
+  width: 2.75rem;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+.factory-node[data-run-state="active"] .factory-node-avatar {
+  border-color: var(--status-agent-running);
+  animation: factory-breathe 1.6s var(--motion-ease-standard) infinite;
+}
+.factory-node-caption {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  width: 10rem;
+  transform: translateX(-50%);
+  text-align: center;
+  pointer-events: none;
+}
+.factory-node-corner {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  display: flex;
+  height: 1.25rem;
+  width: 1.25rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  background: var(--factory-tone);
+  color: var(--background);
+  animation: factory-pop var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+
+/* Hover toolbar above a step. */
+.factory-node-toolbar {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  pointer-events: none;
+  transition: opacity var(--motion-duration-fast) var(--motion-ease-standard), transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-node:hover .factory-node-toolbar {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  pointer-events: auto;
+}
+.factory-node[data-run-state="active"]:hover .factory-node-toolbar { opacity: 0; pointer-events: none; }
+.factory-node-toolbar button {
+  display: flex;
+  height: 1.5rem;
+  width: 1.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(var(--radius) - 2px);
+  color: var(--muted-foreground);
+}
+.factory-node-toolbar button:hover { background: var(--accent); color: var(--foreground); }
+
+/* "Agent is working" speech bubble. */
+.factory-node-bubble {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  max-width: 16rem;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in oklab, var(--status-agent-running) 45%, var(--border));
+  border-radius: 9999px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  transform: translateX(-50%);
+  box-shadow: 0 6px 16px color-mix(in oklab, var(--status-agent-running) 18%, transparent);
+  animation: factory-bubble-in var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+.factory-typing { display: inline-flex; gap: 2px; }
+.factory-typing span {
+  height: 4px;
+  width: 4px;
+  border-radius: 9999px;
+  background: var(--status-agent-running);
+  animation: factory-typing 1.2s var(--motion-ease-standard) infinite;
+}
+.factory-typing span:nth-child(2) { animation-delay: 0.15s; }
+.factory-typing span:nth-child(3) { animation-delay: 0.3s; }
+
+/* Handles and the "+" stub on open outputs. */
+.factory-handle.react-flow__handle {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--muted-foreground);
+  background: var(--card);
+  transition: transform var(--motion-duration-fast) var(--motion-ease-standard), border-color var(--motion-duration-fast) var(--motion-ease-standard), background-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-handle.react-flow__handle:hover,
+.factory-handle.react-flow__handle.connectingfrom,
+.factory-handle.react-flow__handle.connectingto {
+  border-color: var(--primary);
+  background: var(--primary);
+  transform: translate(50%, -50%) scale(1.35);
+}
+.factory-handle.react-flow__handle-left:hover,
+.factory-handle.react-flow__handle-left.connectingto { transform: translate(-50%, -50%) scale(1.35); }
+.factory-handle-yes.react-flow__handle { top: 30%; }
+.factory-handle-no.react-flow__handle { top: 70%; }
+.factory-node-add {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  transform: translateY(-50%);
+}
+.factory-node-add[data-output="yes"] { top: 30%; }
+.factory-node-add[data-output="no"] { top: 70%; }
+.factory-node-add-line {
+  height: 2px;
+  width: 2.25rem;
+  background: var(--border);
+}
+.factory-node-add-label {
+  position: absolute;
+  top: -15px;
+  left: 4px;
+  font-size: var(--text-nano);
+  color: var(--muted-foreground);
+}
+.factory-node-add button {
+  display: flex;
+  height: 1.5rem;
+  width: 1.5rem;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px dashed var(--muted-foreground);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--card);
+  color: var(--muted-foreground);
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard), border-color var(--motion-duration-fast) var(--motion-ease-standard), transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-node-add button:hover { border-style: solid; border-color: var(--primary); color: var(--primary); transform: scale(1.1); }
+
+/* Connections: done paths turn green; live hand-offs carry moving message packets. */
+.factory-flow .factory-edge .react-flow__edge-path {
+  stroke-width: 2;
+  transition: stroke var(--motion-duration-base) var(--motion-ease-standard), stroke-opacity var(--motion-duration-base) var(--motion-ease-standard);
+}
+.factory-flow .factory-edge-done .react-flow__edge-path { stroke: var(--status-task-done); }
+.factory-flow .factory-edge-flowing .react-flow__edge-path {
+  stroke: var(--status-agent-running);
+  stroke-dasharray: 6 6;
+  animation: factory-dash 0.6s linear infinite;
+}
+.factory-flow .factory-edge-skipped .react-flow__edge-path { stroke-opacity: 0.25; }
+.factory-flow .react-flow__edge.selected .react-flow__edge-path { stroke: var(--primary); }
+.factory-packet {
+  fill: var(--status-agent-running);
+  filter: drop-shadow(0 0 4px var(--status-agent-running));
+}
+.factory-edge-label {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: all;
+}
+.factory-edge-pill,
+.factory-edge-message {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--card);
+  padding: 1px 8px;
+  font-size: var(--text-nano);
+  color: var(--muted-foreground);
+}
+.factory-edge-pill[data-tone="done"] { border-color: color-mix(in oklab, var(--status-task-done) 45%, var(--border)); color: var(--status-task-done); }
+.factory-edge-message {
+  max-width: 15rem;
+  border-color: color-mix(in oklab, var(--status-agent-running) 45%, var(--border));
+  color: var(--foreground);
+  padding: 3px 10px;
+  box-shadow: 0 4px 12px color-mix(in oklab, var(--status-agent-running) 18%, transparent);
+  animation: factory-bubble-in var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+.factory-edge-message svg { color: var(--status-agent-running); }
+.factory-edge-actions { display: inline-flex; gap: 2px; animation: factory-pop var(--motion-duration-fast) var(--motion-ease-out-expo); }
+.factory-edge-actions button {
+  display: flex;
+  height: 1.375rem;
+  width: 1.375rem;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--card);
+  color: var(--muted-foreground);
+}
+.factory-edge-actions button:hover { border-color: var(--primary); color: var(--primary); }
+
+/* Slide-in side panels. */
+/* Docked like n8n's sidebar: full height, flush right, sliding over the canvas.
+   Hidden panels leave layout and focus order once they have slid out. */
+.factory-panel {
+  transform: translateX(100%);
+  visibility: hidden;
+  box-shadow: -12px 0 32px color-mix(in oklab, var(--foreground) 10%, transparent);
+  transition:
+    transform var(--motion-duration-slow) var(--motion-ease-out-expo),
+    visibility 0s linear var(--motion-duration-slow);
+}
+.factory-panel[data-open="true"] {
+  transform: none;
+  visibility: visible;
+  transition: transform var(--motion-duration-slow) var(--motion-ease-out-expo), visibility 0s;
+}
+.factory-panel-item { transition: background-color var(--motion-duration-fast) var(--motion-ease-standard), transform var(--motion-duration-fast) var(--motion-ease-standard); }
+.factory-panel-item:hover { background: var(--accent); transform: translateX(2px); }
+.factory-panel-tab {
+  border-bottom: 2px solid transparent;
+  color: var(--muted-foreground);
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard), border-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-panel-tab:hover { color: var(--foreground); }
+.factory-panel-tab[aria-selected="true"] { border-bottom-color: var(--primary); color: var(--foreground); }
+
+@keyframes factory-node-enter {
+  from { opacity: 0; transform: scale(0.9); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes factory-spin { to { --factory-spin: 360deg; } }
+@keyframes factory-breathe {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 0.8; }
+}
+@keyframes factory-pop {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes factory-bubble-in {
+  from { opacity: 0; translate: 0 6px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes factory-typing {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+@keyframes factory-dash { to { stroke-dashoffset: -12; } }
+@media (prefers-reduced-motion: reduce) {
+  .factory-node,
+  .factory-node *,
+  .factory-node-frame::before,
+  .factory-node-frame::after,
+  .factory-panel,
+  .factory-edge-message,
+  .factory-flow .factory-edge .react-flow__edge-path { animation: none !important; transition: none !important; }
+  .factory-packets { display: none; }
+}
+
+/* Factory project intake and specification (Module 2). */
+.factory-reveal {
+  animation: factory-reveal var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+.factory-chip {
+  border-color: var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.factory-chip:hover { border-color: color-mix(in oklab, var(--primary) 50%, var(--border)); }
+.factory-chip:active { transform: scale(0.97); }
+.factory-chip[aria-checked="true"] {
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--primary) 12%, var(--background));
+  color: var(--foreground);
+}
+.factory-progress { transition: width var(--motion-duration-slow) var(--motion-ease-out-expo); }
+.factory-priority { border-color: var(--border); color: var(--muted-foreground); }
+.factory-priority-must { border-color: color-mix(in oklab, var(--status-task-blocked) 45%, var(--border)); color: var(--status-task-blocked); }
+.factory-priority-should { border-color: color-mix(in oklab, var(--status-agent-running) 45%, var(--border)); color: var(--status-agent-running); }
+.factory-priority-could { border-color: color-mix(in oklab, var(--status-task-done) 45%, var(--border)); color: var(--status-task-done); }
+.factory-row { transition: background-color var(--motion-duration-fast) var(--motion-ease-standard); }
+.factory-row:hover { background: color-mix(in oklab, var(--accent) 60%, transparent); }
+@keyframes factory-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .factory-reveal, .factory-chip, .factory-progress, .factory-row { animation: none; transition: none; }
+}
+
+/* Factory test outcomes and traceability (Module 4). */
+.factory-outcome, .factory-trace { border-color: var(--border); color: var(--muted-foreground); white-space: nowrap; }
+.factory-outcome[data-outcome="passed"], .factory-trace[data-trace="passing"] {
+  border-color: color-mix(in oklab, var(--status-task-done) 45%, var(--border));
+  background: color-mix(in oklab, var(--status-task-done) 10%, transparent);
+  color: var(--status-task-done);
+}
+.factory-outcome[data-outcome="failed"], .factory-outcome[data-outcome="blocked"], .factory-trace[data-trace="failing"] {
+  border-color: color-mix(in oklab, var(--destructive) 45%, var(--border));
+  background: color-mix(in oklab, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+}
+.factory-trace[data-trace="partial"] {
+  border-color: color-mix(in oklab, var(--status-agent-running) 45%, var(--border));
+  color: var(--status-agent-running);
+}
+.factory-trace[data-trace="uncovered"] {
+  border-style: dashed;
+  border-color: color-mix(in oklab, var(--status-task-blocked) 45%, var(--border));
+  color: var(--status-task-blocked);
+}
+
+/* Factory security severities (Module 6). */
+.factory-severity { border-color: var(--border); color: var(--muted-foreground); white-space: nowrap; text-transform: capitalize; }
+.factory-severity[data-severity="critical"] {
+  border-color: var(--destructive);
+  background: var(--destructive);
+  color: var(--destructive-foreground);
+}
+.factory-severity[data-severity="high"] {
+  border-color: color-mix(in oklab, var(--destructive) 45%, var(--border));
+  background: color-mix(in oklab, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+}
+.factory-severity[data-severity="medium"] {
+  border-color: color-mix(in oklab, var(--status-task-icon-todo) 45%, var(--border));
+  background: color-mix(in oklab, var(--status-task-icon-todo) 8%, transparent);
+  color: var(--status-task-icon-todo);
+}
+.factory-severity[data-severity="low"] {
+  border-color: color-mix(in oklab, var(--status-agent-running) 35%, var(--border));
+  color: var(--status-agent-running);
+}
+
+/* Factory AI drafting and the project pipeline (Module 3). */
+.factory-ai-card { position: relative; transition: border-color var(--motion-duration-base) var(--motion-ease-standard); }
+.factory-ai-card[data-running] {
+  border-color: color-mix(in oklab, var(--status-agent-running) 45%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--status-agent-running) 10%, transparent);
+}
+.factory-ai-card[data-running] .factory-ai-icon {
+  color: var(--status-agent-running);
+  background: color-mix(in oklab, var(--status-agent-running) 14%, transparent);
+  animation: factory-breathe 1.6s var(--motion-ease-standard) infinite;
+}
+.factory-pipeline-step { transition: border-color var(--motion-duration-fast) var(--motion-ease-standard), background-color var(--motion-duration-fast) var(--motion-ease-standard); }
+.factory-pipeline-dot {
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
+  background: var(--background);
+  transition: background-color var(--motion-duration-base) var(--motion-ease-standard), color var(--motion-duration-base) var(--motion-ease-standard);
+}
+.factory-pipeline-step[data-state="done"] .factory-pipeline-dot {
+  border-color: var(--status-task-done);
+  background: var(--status-task-done);
+  color: var(--background);
+  animation: factory-pop var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+.factory-pipeline-step[data-state="current"] .factory-pipeline-dot {
+  border-color: var(--primary);
+  color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .factory-ai-card[data-running] .factory-ai-icon, .factory-pipeline-step[data-state="done"] .factory-pipeline-dot { animation: none; }
+}
+
 @utility scroll-fade-x {
   mask-image: linear-gradient(
     to right,

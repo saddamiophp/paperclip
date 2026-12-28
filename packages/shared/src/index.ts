@@ -3229,3 +3229,10 @@ export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 
 export * from "./factory-workflow-executions.js";
+export * from "./factory-projects.js";
+export * from "./factory-workflow-templates.js";
+export * from "./factory-testing.js";
+export * from "./factory-decisions.js";
+export * from "./factory-security.js";
+export * from "./factory-design.js";
+export * from "./factory-releases.js";

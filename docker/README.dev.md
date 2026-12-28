@@ -19,7 +19,7 @@ docker compose -f docker/docker-compose.dev.yml watch
 
 Keep the second command running in a terminal while developing. It performs the initial source sync and watches for subsequent changes.
 
-Open http://localhost:3100.
+Open http://localhost:3101. The dev stack uses port 3101 (override with `PAPERCLIP_DEV_PORT`) and the Compose project name `paperclip-dev`, so it can run alongside the factory stack on port 3100.
 
 The development database is separate from the factory/production-like database and defaults to `D:\PaperclipData\dev-postgres`. It uses a local-only default password; optionally override it with `DEV_POSTGRES_PASSWORD` in your shell. The database is not published to the Windows host.
 

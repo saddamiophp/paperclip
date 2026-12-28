@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { factoryWorkflowVersions, factoryWorkflows, activityLog, type Db } from "@paperclipai/db";
 import {
   factoryWorkflowDefinitionSchema,
@@ -17,10 +17,12 @@ function toDefinition(
 
 export function factoryWorkflowService(db: Db) {
   return {
-    async list(companyId: string) {
+    /** Company templates (projectId null) or one project's workflows. */
+    async list(companyId: string, projectId: string | null = null) {
       return db.select({
         id: factoryWorkflows.id,
         companyId: factoryWorkflows.companyId,
+        projectId: factoryWorkflows.projectId,
         name: factoryWorkflows.name,
         description: factoryWorkflows.description,
         status: factoryWorkflows.status,
@@ -28,14 +30,18 @@ export function factoryWorkflowService(db: Db) {
         createdAt: factoryWorkflows.createdAt,
         updatedAt: factoryWorkflows.updatedAt,
       }).from(factoryWorkflows)
-        .where(eq(factoryWorkflows.companyId, companyId))
+        .where(and(
+          eq(factoryWorkflows.companyId, companyId),
+          projectId ? eq(factoryWorkflows.projectId, projectId) : isNull(factoryWorkflows.projectId),
+        ))
         .orderBy(desc(factoryWorkflows.updatedAt), desc(factoryWorkflows.id));
     },
 
-    async create(companyId: string, userId: string | null, input: CreateFactoryWorkflowInput) {
+    async create(companyId: string, userId: string | null, input: CreateFactoryWorkflowInput, projectId: string | null = null) {
       return db.transaction(async (tx) => {
         const [workflow] = await tx.insert(factoryWorkflows).values({
           companyId,
+          projectId,
           name: input.name,
           description: input.description ?? null,
           createdByUserId: userId,
@@ -59,7 +65,7 @@ export function factoryWorkflowService(db: Db) {
           entityType: "factory_workflow",
           entityId: workflow.id,
           responsibleUserId: userId,
-          details: { name: workflow.name, version: 1 },
+          details: { name: workflow.name, version: 1, projectId },
         });
         return { ...workflow, definition, version: 1 };
       });

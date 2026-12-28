@@ -320,3 +320,9 @@ export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./h
 export { factoryWorkflows, factoryWorkflowVersions } from "./factory_workflows.js";
 
 export { factoryWorkflowExecutions, factoryWorkflowNodeExecutions } from "./factory_workflow_executions.js";
+export { factoryProjectIntakes, factoryProjectSpecs, factoryRequirements, factoryGenerationJobs, factoryProjectDocuments } from "./factory_projects.js";
+export { factoryTestPlans, factoryTestCases, factoryTestResults } from "./factory_testing.js";
+export { factoryDecisionLogs, factoryDecisions } from "./factory_decisions.js";
+export { factorySecurityRegisters, factorySecurityFindings, factorySecurityEvents } from "./factory_security.js";
+export { factoryDesignBriefs, factoryDesignArtifacts, factoryDesignArtifactVersions } from "./factory_design.js";
+export { factoryReleases } from "./factory_releases.js";

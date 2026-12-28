@@ -118,3 +118,56 @@ export function validateFactoryWorkflow(workflow: FactoryWorkflowDefinition): st
     return `${path}${issue.message}`;
   });
 }
+
+// Wide enough after a 240px agent card for a hand-off message on the connection.
+const LAYOUT_COLUMN_GAP = 420;
+const LAYOUT_ROW_GAP = 190;
+const LAYOUT_ORIGIN = { x: 60, y: 60 };
+
+/**
+ * Left-to-right layered layout: each node's column is its longest path from
+ * a root, rows follow the authored order. Cycles (rejected by validation)
+ * fall back to column 0 rather than looping.
+ */
+export function layoutFactoryWorkflow(
+  nodes: FactoryWorkflowNode[],
+  edges: FactoryWorkflowEdge[],
+): FactoryWorkflowNode[] {
+  const incoming = new Map<string, string[]>();
+  for (const edge of edges) incoming.set(edge.target, [...(incoming.get(edge.target) ?? []), edge.source]);
+  const column = new Map<string, number>();
+  const visiting = new Set<string>();
+  function columnOf(nodeId: string): number {
+    const known = column.get(nodeId);
+    if (known !== undefined) return known;
+    if (visiting.has(nodeId)) return 0;
+    visiting.add(nodeId);
+    const sources = (incoming.get(nodeId) ?? []).filter((source) => nodes.some((node) => node.id === source));
+    const value = sources.length === 0 ? 0 : Math.max(...sources.map(columnOf)) + 1;
+    visiting.delete(nodeId);
+    column.set(nodeId, value);
+    return value;
+  }
+  const rows = new Map<number, number>();
+  return nodes.map((node) => {
+    const col = columnOf(node.id);
+    const row = rows.get(col) ?? 0;
+    rows.set(col, row + 1);
+    return { ...node, position: { x: LAYOUT_ORIGIN.x + col * LAYOUT_COLUMN_GAP, y: LAYOUT_ORIGIN.y + row * LAYOUT_ROW_GAP } } as FactoryWorkflowNode;
+  });
+}
+
+/** True when two node cards would cover each other on the canvas. */
+export function factoryWorkflowNodesOverlap(
+  nodes: FactoryWorkflowNode[],
+  size: { width: number; height: number },
+): boolean {
+  for (let i = 0; i < nodes.length; i += 1) {
+    for (let j = i + 1; j < nodes.length; j += 1) {
+      const a = nodes[i]!.position;
+      const b = nodes[j]!.position;
+      if (Math.abs(a.x - b.x) < size.width && Math.abs(a.y - b.y) < size.height) return true;
+    }
+  }
+  return false;
+}

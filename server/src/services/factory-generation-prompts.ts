@@ -1,0 +1,424 @@
+import {
+  FACTORY_TEST_RESULTS_DOCUMENT_KEY,
+  FACTORY_TEST_TYPES,
+  FACTORY_DOCUMENT_DEFINITIONS,
+  FACTORY_GENERATION_DOCUMENT_KEYS,
+  FACTORY_DESIGN_ARTIFACT_KINDS,
+  FACTORY_DESIGN_ARTIFACTS_DOCUMENT_KEY,
+  FACTORY_DESIGN_BRIEF_DOCUMENT_KEY,
+  FACTORY_DESIGN_BRIEF_SECTIONS,
+  FACTORY_INTAKE_QUESTIONNAIRE,
+  FACTORY_OPEN_SECURITY_FINDINGS_DOCUMENT_KEY,
+  FACTORY_SECURITY_CATEGORIES,
+  FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY,
+  FACTORY_SECURITY_SEVERITIES,
+  formatFactoryOpenSecurityFindings,
+  type FactorySecurityFindingForReport,
+  formatFactoryDecisions,
+  type FactoryDecisionForPrompt,
+  type FactoryDocumentKind,
+  type FactoryIntakeAnswers,
+  type FactoryRequirementBaselineEntry,
+} from "@paperclipai/shared";
+
+/**
+ * Task descriptions for Factory drafting agents. The agent writes its result
+ * to an issue document on its own task; the server imports that document when
+ * the task is done, so these texts define the output contract.
+ */
+
+interface CurrentRequirement {
+  key: string;
+  title: string;
+  description: string;
+  kind: string;
+  priority: string;
+  acceptanceCriteria: string[];
+}
+
+function questionnaireForPrompt() {
+  return FACTORY_INTAKE_QUESTIONNAIRE.sections.map((section) => ({
+    section: section.title,
+    questions: section.questions.map((question) => ({
+      id: question.id,
+      question: question.label,
+      type: question.type,
+      ...(question.required ? { required: true } : {}),
+      ...(question.options ? { options: question.options.map((option) => option.value) } : {}),
+      ...(question.showIf ? { onlyWhen: question.showIf } : {}),
+      ...(question.min !== undefined ? { min: question.min } : {}),
+      ...(question.max !== undefined ? { max: question.max } : {}),
+    })),
+  }));
+}
+
+/** Human-readable intake answers, by question label. */
+export function formatIntakeAnswers(answers: FactoryIntakeAnswers): string {
+  const lines: string[] = [];
+  for (const section of FACTORY_INTAKE_QUESTIONNAIRE.sections) {
+    for (const question of section.questions) {
+      const answer = answers[question.id];
+      if (answer === undefined || answer === null || (Array.isArray(answer) && answer.length === 0)) continue;
+      const labels = new Map((question.options ?? []).map((option) => [option.value, option.label]));
+      const text = Array.isArray(answer)
+        ? answer.map((value) => labels.get(value) ?? value).join(", ")
+        : typeof answer === "boolean" ? (answer ? "Yes" : "No")
+        : labels.get(String(answer)) ?? String(answer);
+      lines.push(`- **${question.label}** ${text}`);
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : "_No intake answers yet._";
+}
+
+export function formatRequirements(requirements: Array<CurrentRequirement | FactoryRequirementBaselineEntry>): string {
+  if (requirements.length === 0) return "_No requirements yet._";
+  return requirements.map((requirement) => [
+    `- **${requirement.key}** [${requirement.priority}, ${requirement.kind}] ${requirement.title}`,
+    requirement.description ? `  ${requirement.description.replace(/\n/g, "\n  ")}` : null,
+    ...requirement.acceptanceCriteria.map((criterion) => `  - [ ] ${criterion}`),
+  ].filter(Boolean).join("\n")).join("\n");
+}
+
+export function intakeSpecTaskDescription(input: {
+  projectName: string;
+  brief: string;
+  feedback?: string | null;
+  currentAnswers: FactoryIntakeAnswers;
+  currentRequirements: CurrentRequirement[];
+}): string {
+  const key = FACTORY_GENERATION_DOCUMENT_KEYS.intake_spec;
+  const revising = Boolean(input.feedback) || input.currentRequirements.length > 0;
+  return [
+    `You are the business analyst for the software project **${input.projectName}**.`,
+    "Read the client brief below, then draft the project intake and the software specification.",
+    "",
+    "## Client brief",
+    input.brief,
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(revising ? [
+      "",
+      "## Current draft (revise it; keep what is still right)",
+      "### Intake answers",
+      formatIntakeAnswers(input.currentAnswers),
+      "### Requirements",
+      formatRequirements(input.currentRequirements),
+    ] : []),
+    "",
+    "## What to produce",
+    "1. **Intake answers** for the questionnaire below. Use the question `id` as the key. Answer only what the brief supports or what is a safe, clearly reasonable assumption; leave out questions you cannot answer.",
+    "   - `single_choice`: one option value. `multi_choice`: an array of option values. `boolean`: true/false. `number`: a number. `date`: \"YYYY-MM-DD\". `text`: under 200 characters. `long_text`: plain text.",
+    "   - Answer an `onlyWhen` question only when its condition holds.",
+    "2. **Requirements**: a complete, testable specification. Each has a short `title`, a `description`, a `kind` (functional, non_functional or constraint), a MoSCoW `priority` (must, should, could, wont) and 2–5 `acceptanceCriteria` written as verifiable statements. Cover functional scope, non-functional qualities (security, performance, availability, compliance) and constraints. Typically 10–40 requirements.",
+    "",
+    "### Questionnaire",
+    "```json",
+    JSON.stringify(questionnaireForPrompt(), null, 1),
+    "```",
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown). It may start with a short summary of your assumptions and open questions, and it must end with exactly one fenced \`json\` block of this shape:`,
+    "```json",
+    JSON.stringify({
+      answers: { problem: "…", platforms: ["web"], needs_auth: true },
+      requirements: [{ title: "…", description: "…", kind: "functional", priority: "must", acceptanceCriteria: ["…", "…"] }],
+    }, null, 1),
+    "```",
+    "Then mark this task **done**. The answers and requirements are imported as a draft that people review and approve; do not approve anything yourself.",
+    "If the brief is too thin to draft anything useful, write the document with your questions and an empty draft, then mark the task done.",
+  ].join("\n");
+}
+
+export function sdlcDocsTaskDescription(input: {
+  projectName: string;
+  brief: string | null;
+  answers: FactoryIntakeAnswers;
+  baseline: FactoryRequirementBaselineEntry[];
+  baselineVersion: number;
+  feedback?: string | null;
+  current: Partial<Record<FactoryDocumentKind, string>>;
+}): string {
+  const docs = (Object.keys(FACTORY_DOCUMENT_DEFINITIONS) as FactoryDocumentKind[]).map((kind) => {
+    const definition = FACTORY_DOCUMENT_DEFINITIONS[kind];
+    return [
+      `### ${definition.title} — document key \`${FACTORY_GENERATION_DOCUMENT_KEYS[kind]}\``,
+      definition.summary,
+      "Sections:",
+      ...definition.sections.map((section, index) => `${index + 1}. ${section}`),
+    ].join("\n");
+  });
+  const existing = (Object.entries(input.current) as Array<[FactoryDocumentKind, string]>).filter(([, body]) => body.trim());
+  return [
+    `You are the solution architect for the software project **${input.projectName}**.`,
+    `The specification (baseline v${input.baselineVersion}) is approved. Write the SDLC documents the delivery agents will build from.`,
+    "",
+    ...(input.brief ? ["## Client brief", input.brief, ""] : []),
+    "## Approved intake",
+    formatIntakeAnswers(input.answers),
+    "",
+    "## Approved requirements",
+    formatRequirements(input.baseline),
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(existing.length > 0 ? ["", "## Current drafts (revise them; keep what is still right)", ...existing.map(([kind, body]) => `### ${FACTORY_DOCUMENT_DEFINITIONS[kind].title}\n${body}`)] : []),
+    "",
+    "## What to produce",
+    "Two markdown documents. Trace every requirement to where it is covered by its REQ key, and do not invent scope the requirements do not support; list assumptions and open questions instead.",
+    "",
+    ...docs,
+    "",
+    "## How to deliver",
+    `Write each document as an issue document on **this task** using the keys above (\`${FACTORY_GENERATION_DOCUMENT_KEYS.srd}\` and \`${FACTORY_GENERATION_DOCUMENT_KEYS.sld}\`), then mark this task **done**.`,
+    "Both documents are reviewed and approved by people before any delivery work starts; do not approve anything yourself.",
+  ].join("\n");
+}
+
+/** Brief for a delivery agent: the approved SDLC pack its workflow step builds from. */
+export function handoffBrief(input: { projectName: string; baselineVersion: number; srdVersion: number; sldVersion: number; testPlanVersion?: number; decisionsVersion?: number; designVersion?: number }): string {
+  return [
+    "## Approved project documents",
+    `This task delivers part of **${input.projectName}**. Build from the approved documents attached to this task:`,
+    `- \`${FACTORY_GENERATION_DOCUMENT_KEYS.srd}\` — ${FACTORY_DOCUMENT_DEFINITIONS.srd.title}, approved v${input.srdVersion}`,
+    `- \`${FACTORY_GENERATION_DOCUMENT_KEYS.sld}\` — ${FACTORY_DOCUMENT_DEFINITIONS.sld.title}, approved v${input.sldVersion}`,
+    `- \`requirements\` — approved requirements baseline v${input.baselineVersion}`,
+    ...(input.testPlanVersion ? [`- \`test-plan\` — approved test plan v${input.testPlanVersion}`] : []),
+    ...(input.decisionsVersion ? [`- \`${FACTORY_GENERATION_DOCUMENT_KEYS.decisions}\` — architecture decisions in force, approved log v${input.decisionsVersion}. Follow them; propose a new decision in a comment rather than departing from one.`] : []),
+    ...(input.designVersion ? [
+      `- \`${FACTORY_DESIGN_BRIEF_DOCUMENT_KEY}\` — approved design brief v${input.designVersion}, with the approved design artifacts listed in \`approved-design-artifacts\`. Build the user interface to match them.`,
+    ] : []),
+    "Reference REQ keys in your work. If the documents conflict with this step's instructions, or you need a change of scope, say so in a comment instead of guessing.",
+    ...(input.testPlanVersion ? ["", testResultsInstructions()] : []),
+    "",
+    securityReportingInstructions(),
+    "",
+    designArtifactInstructions(),
+    "",
+    connectedAppInstructions(input.projectName),
+  ].join("\n");
+}
+
+interface PromptTestCase {
+  key: string;
+  title: string;
+  type: string;
+  requirementKeys: string[];
+  preconditions: string;
+  steps: string[];
+  expectedResult: string;
+}
+
+export function formatTestCases(testCases: PromptTestCase[]): string {
+  if (testCases.length === 0) return "_No test cases yet._";
+  return testCases.map((testCase) => [
+    `- **${testCase.key}** [${testCase.type}] ${testCase.title} → ${testCase.requirementKeys.join(", ")}`,
+    testCase.preconditions ? `  Preconditions: ${testCase.preconditions}` : null,
+    ...testCase.steps.map((step, index) => `  ${index + 1}. ${step}`),
+    testCase.expectedResult ? `  Expected: ${testCase.expectedResult}` : null,
+  ].filter(Boolean).join("\n")).join("\n");
+}
+
+export function testPlanTaskDescription(input: {
+  projectName: string;
+  baseline: FactoryRequirementBaselineEntry[];
+  baselineVersion: number;
+  srd: string | null;
+  current: PromptTestCase[];
+  feedback?: string | null;
+}): string {
+  const key = FACTORY_GENERATION_DOCUMENT_KEYS.test_plan;
+  return [
+    `You are the QA lead for the software project **${input.projectName}**.`,
+    `The specification (baseline v${input.baselineVersion}) is approved. Write the test plan that proves every requirement is met.`,
+    "",
+    "## Approved requirements",
+    formatRequirements(input.baseline),
+    ...(input.srd ? ["", "## Approved SRD (context)", input.srd] : []),
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(input.current.length > 0 ? ["", "## Current test plan (revise it; keep what is still right)", formatTestCases(input.current)] : []),
+    "",
+    "## What to produce",
+    "Test cases that together cover every requirement except \"wont\" ones, and every acceptance criterion. Each test case has:",
+    `- \`title\`, a \`type\` (${FACTORY_TEST_TYPES.join(", ")}) and \`requirementKeys\`: the REQ keys it verifies (only keys listed above);`,
+    "- `preconditions`, ordered `steps` and an `expectedResult` a tester or an automated test can check.",
+    "Prefer automated types (unit, integration, e2e) where practical; add performance and security tests for non-functional requirements.",
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown). It may start with a short summary of the strategy, and it must end with exactly one fenced \`json\` block of this shape:`,
+    "```json",
+    JSON.stringify({ testCases: [{ title: "…", type: "integration", requirementKeys: ["REQ-001"], preconditions: "…", steps: ["…", "…"], expectedResult: "…" }] }, null, 1),
+    "```",
+    "Then mark this task **done**. The test plan is reviewed and approved by people; do not approve anything yourself.",
+  ].join("\n");
+}
+
+/** How a delivery agent reports test results back to the Factory. */
+export function testResultsInstructions(): string {
+  return [
+    "## Reporting test results",
+    `If this step runs tests from the \`test-plan\` document, write an issue document with key \`${FACTORY_TEST_RESULTS_DOCUMENT_KEY}\` on this task ending with a fenced \`json\` list:`,
+    "```json",
+    JSON.stringify([{ testCase: "TC-001", outcome: "passed", evidence: "CI run #123: 14 assertions passed" }], null, 1),
+    "```",
+    "Outcomes: passed, failed, blocked or skipped. Update the document as you re-run tests; each new version is recorded in the project's traceability matrix.",
+  ].join("\n");
+}
+
+export function decisionsTaskDescription(input: {
+  projectName: string;
+  baseline: FactoryRequirementBaselineEntry[];
+  baselineVersion: number;
+  sld: string;
+  inForce: FactoryDecisionForPrompt[];
+  drafts: FactoryDecisionForPrompt[];
+  feedback?: string | null;
+}): string {
+  const key = FACTORY_GENERATION_DOCUMENT_KEYS.decisions;
+  return [
+    `You are the solution architect for the software project **${input.projectName}**.`,
+    `The specification (baseline v${input.baselineVersion}) and the SLD are approved. Record the architecture decisions the delivery team must follow.`,
+    "",
+    "## Approved SLD",
+    input.sld,
+    "",
+    "## Approved requirements",
+    formatRequirements(input.baseline),
+    ...(input.inForce.length > 0 ? ["", "## Decisions already approved and in force (do not repeat them)", formatFactoryDecisions(input.inForce)] : []),
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(input.drafts.length > 0 ? ["", "## Current draft decisions (revise them; keep what is still right)", formatFactoryDecisions(input.drafts)] : []),
+    "",
+    "## What to produce",
+    "One record per significant, hard-to-reverse choice: architecture style, data stores, integration and API style, authentication, hosting and deployment, key libraries and frameworks. Each decision has:",
+    "- `title` (short, e.g. \"Use PostgreSQL for transactional data\"), `context` (the forces and constraints), `decision` (what was chosen), `consequences` (trade-offs and follow-up work), `alternatives` (options considered and why they lost);",
+    "- `requirementKeys`: the REQ keys the decision serves (only keys listed above);",
+    "- `supersedes`: only when the decision replaces one already in force, its ADR key.",
+    "Do not invent scope the requirements and SLD do not support.",
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown). It must end with exactly one fenced \`json\` block of this shape:`,
+    "```json",
+    JSON.stringify({ decisions: [{ title: "…", context: "…", decision: "…", consequences: "…", alternatives: ["…"], requirementKeys: ["REQ-001"], supersedes: null }] }, null, 1),
+    "```",
+    "Then mark this task **done**. The decisions are reviewed and approved by people; do not approve anything yourself.",
+  ].join("\n");
+}
+
+/** How any project agent reports security findings, and updates the ones attached to its task. */
+export function securityReportingInstructions(): string {
+  const key = FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY;
+  return [
+    "## Reporting security findings",
+    `Unresolved findings for this project, if any, are attached as \`${FACTORY_OPEN_SECURITY_FINDINGS_DOCUMENT_KEY}\`. Do not introduce new ones.`,
+    `If you find a vulnerability, or fix one, write an issue document with key \`${key}\` on this task ending with a fenced \`json\` block:`,
+    "```json",
+    JSON.stringify({ findings: [
+      { title: "SQL injection in invoice search", severity: "high", category: "injection", location: "api/invoices/search", description: "…", recommendation: "…", evidence: "…" },
+      { finding: "SEC-001", status: "fixed", evidence: "Parameterised query; regression test added in PR #12" },
+    ] }, null, 1),
+    "```",
+    `Severity: ${FACTORY_SECURITY_SEVERITIES.join(", ")}. Category: ${FACTORY_SECURITY_CATEGORIES.join(", ")}.`,
+    "To update a known finding use its key with status in_progress or fixed. People verify fixes; never report a finding as verified.",
+  ].join("\n");
+}
+
+export function securityReviewTaskDescription(input: {
+  projectName: string;
+  baseline: FactoryRequirementBaselineEntry[];
+  baselineVersion: number;
+  srd: string | null;
+  sld: string;
+  decisions: FactoryDecisionForPrompt[];
+  findings: FactorySecurityFindingForReport[];
+  feedback?: string | null;
+}): string {
+  const key = FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY;
+  return [
+    `You are the security reviewer for the software project **${input.projectName}**.`,
+    `Review the approved design (requirements baseline v${input.baselineVersion}) for security weaknesses before and while it is built: threat-model it the way an attacker would.`,
+    "",
+    "## Approved SLD",
+    input.sld,
+    ...(input.srd ? ["", "## Approved SRD", input.srd] : []),
+    "",
+    "## Approved requirements",
+    formatRequirements(input.baseline),
+    ...(input.decisions.length > 0 ? ["", "## Architecture decisions in force", formatFactoryDecisions(input.decisions)] : []),
+    ...(input.findings.length > 0 ? ["", "## Findings already recorded (do not report them again)", formatFactoryOpenSecurityFindings(input.findings)] : []),
+    ...(input.feedback ? ["", "## Focus requested by the reviewer", input.feedback] : []),
+    "",
+    "## What to produce",
+    "One finding per concrete weakness: authentication and session handling, access control between users and tenants, injection, secrets and cryptography, personal data exposure, dependencies, configuration and logging. Skip generic advice that applies to every project.",
+    `Each finding has a \`title\`, a \`severity\` (${FACTORY_SECURITY_SEVERITIES.join(", ")}), a \`category\` (${FACTORY_SECURITY_CATEGORIES.join(", ")}), the \`location\` (component, endpoint or document section), a \`description\` of the risk, a \`recommendation\`, and the \`requirementKeys\` it affects (only keys listed above).`,
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown). It must end with exactly one fenced \`json\` block: \`{ "findings": [ … ] }\`. Then mark this task **done**.`,
+    "People triage every finding; do not mark anything fixed or verified yourself.",
+  ].join("\n");
+}
+
+/** How any project agent records design artifacts it produces. */
+export function designArtifactInstructions(): string {
+  return [
+    "## Recording design artifacts",
+    `If you produce or update wireframes, mockups, prototypes, user flows or style guides, write an issue document with key \`${FACTORY_DESIGN_ARTIFACTS_DOCUMENT_KEY}\` on this task ending with a fenced \`json\` block:`,
+    "```json",
+    JSON.stringify({ artifacts: [
+      { title: "Invoice list — desktop", kind: "mockup", url: "https://www.figma.com/file/…", requirementKeys: ["REQ-001"], note: "First pass" },
+      { artifact: "DES-001", url: "https://www.figma.com/file/…?v=2", note: "Added empty state" },
+    ] }, null, 1),
+    "```",
+    `Kinds: ${FACTORY_DESIGN_ARTIFACT_KINDS.join(", ")}. Links must be http or https. Each new link becomes a version that people review with the design.`,
+  ].join("\n");
+}
+
+export function designBriefTaskDescription(input: {
+  projectName: string;
+  answers: string;
+  baseline: FactoryRequirementBaselineEntry[];
+  baselineVersion: number;
+  srd: string | null;
+  current: string | null;
+  feedback?: string | null;
+}): string {
+  const key = FACTORY_DESIGN_BRIEF_DOCUMENT_KEY;
+  return [
+    `You are the product designer for the software project **${input.projectName}**.`,
+    `The specification (baseline v${input.baselineVersion}) is approved. Write the design brief the UI work will follow.`,
+    "",
+    "## Project intake",
+    input.answers,
+    "",
+    "## Approved requirements",
+    formatRequirements(input.baseline),
+    ...(input.srd ? ["", "## Approved SRD (context)", input.srd] : []),
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(input.current?.trim() ? ["", "## Current brief (revise it; keep what is still right)", input.current] : []),
+    "",
+    "## What to produce",
+    "A markdown design brief with these sections:",
+    ...FACTORY_DESIGN_BRIEF_SECTIONS.map((section, index) => `${index + 1}. ${section}`),
+    "Trace every user journey and screen to its REQ keys. Be concrete about states, accessibility and responsive behaviour; mark assumptions as assumptions.",
+    "",
+    "## How to deliver",
+    `Write the brief as an issue document on **this task** with key \`${key}\` (markdown), then mark this task **done**.`,
+    `If you also produce wireframes or mockups, list their links in a \`${FACTORY_DESIGN_ARTIFACTS_DOCUMENT_KEY}\` document as described below.`,
+    "The design is reviewed and approved by people; do not approve anything yourself.",
+    "",
+    "## Working in Figma",
+    "If you have Figma tools (for example a connected Figma app), create or update the wireframes and mockups in Figma and report each file's share link as an artifact below. Without Figma tools, describe the screens in the brief and report any links you do have.",
+    "",
+    designArtifactInstructions(),
+  ].join("\n");
+}
+
+/**
+ * Connected apps (Jira, Figma, ...) reach agents as tools through the company's
+ * connectors; the Factory never calls them itself. Paperclip stays the record of
+ * what was approved, so agents mirror into those apps and never take decisions from them.
+ */
+export function connectedAppInstructions(projectName: string): string {
+  return [
+    "## Connected apps",
+    "Use these only if you have the tools for them (for example a connected Jira or Figma app); otherwise skip this section.",
+    `- **Jira**: mirror your work into the Jira project for **${projectName}** (find it by name; if there is none or it is ambiguous, say so in a task comment and carry on without Jira). Create or update one Jira issue per requirement you work on, with its REQ key at the start of the summary (for example \`REQ-001: Create invoices\`), and search for that key before creating so you never make a duplicate. Keep the Jira status in step with this task and link the Paperclip task in the issue.`,
+    "- **Figma**: open the approved design artifacts' links to see the screens you are building; report any new design work as a design artifact.",
+    "Paperclip is the source of truth for scope and approvals: never treat a change made in Jira or Figma as approved. Raise it on this task instead.",
+  ].join("\n");
+}

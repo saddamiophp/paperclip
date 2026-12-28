@@ -21,6 +21,7 @@ CREATE TABLE "factory_workflow_executions" (
 );--> statement-breakpoint
 CREATE INDEX "factory_workflow_executions_company_workflow_idx" ON "factory_workflow_executions" USING btree ("company_id", "workflow_id", "created_at");--> statement-breakpoint
 CREATE INDEX "factory_workflow_executions_company_status_idx" ON "factory_workflow_executions" USING btree ("company_id", "status", "created_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "factory_workflow_executions_company_id_uq" ON "factory_workflow_executions" USING btree ("company_id", "id");--> statement-breakpoint
 CREATE UNIQUE INDEX "factory_workflow_executions_idempotency_uq" ON "factory_workflow_executions" USING btree ("company_id", "idempotency_key") WHERE "idempotency_key" IS NOT NULL;--> statement-breakpoint
 CREATE TABLE "factory_workflow_node_executions" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,

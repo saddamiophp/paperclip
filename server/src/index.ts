@@ -69,6 +69,7 @@ import { markGitRestorePointExpired } from "./services/git-restore-point-storage
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
+import { registerFactoryWorkflowWork } from "./services/factory-workflow-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
@@ -1531,6 +1532,10 @@ async function startServerWithDatabaseTeardown(
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
+  // Without the heartbeat scheduler, dispatched workflow tasks wait for
+  // assignment recovery instead of an immediate agent wake.
+  const factoryWorkflowWorker = registerFactoryWorkflowWork(db, deliveryWork, heartbeat ? { wakeup: heartbeat.wakeup } : {});
+  server.on("close", factoryWorkflowWorker.stop);
   skillSourceSync.start(deliveryWork);
   idleDeadlineOwners.skills = bindIdleDeadlineOwner(skillSourceSync.reconciliationSnapshot, readIdleSkillSourceSchedule,
     () => ({ coverage: { kind: "skill_sources" } }));
@@ -1656,7 +1661,7 @@ async function startServerWithDatabaseTeardown(
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready)
     .catch((err: unknown) => logger.error({ err }, "startup provider task recovery failed"))));
   trackHeartbeatSchedulerWork(startupTimeline.background("delivery_workers", () => timeStartupRecovery("delivery_workers",
-    () => Promise.all([budgetEnforcementWorker, accountingWorker, personCommentWaitWorker, fastResponseWorker, ...deliveryWorkers].map(worker => worker.ready)))));
+    () => Promise.all([budgetEnforcementWorker, accountingWorker, personCommentWaitWorker, factoryWorkflowWorker, fastResponseWorker, ...deliveryWorkers].map(worker => worker.ready)))));
   trackHeartbeatSchedulerWork(startupTimeline.background("github_connections",
     () => Promise.all([githubEventWorker.ready, githubContinuityWorker.ready])));
 

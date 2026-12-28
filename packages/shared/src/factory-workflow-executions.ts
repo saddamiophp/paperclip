@@ -10,6 +10,13 @@ export const FACTORY_WORKFLOW_EXECUTION_STATUSES = [
 export type FactoryWorkflowExecutionStatus =
   (typeof FACTORY_WORKFLOW_EXECUTION_STATUSES)[number];
 
+/** How a finished run ended: the outcome of the end node it reached, or
+ * `rejected` when an approval was rejected, or `failed` when a node failed. */
+export const FACTORY_WORKFLOW_EXECUTION_OUTCOMES = ["completed", "rejected", "failed"] as const;
+
+export type FactoryWorkflowExecutionOutcome =
+  (typeof FACTORY_WORKFLOW_EXECUTION_OUTCOMES)[number];
+
 export const FACTORY_WORKFLOW_NODE_EXECUTION_STATUSES = [
   "pending",
   "ready",
@@ -26,7 +33,7 @@ export type FactoryWorkflowNodeExecutionStatus =
 const executionTransitions: Record<FactoryWorkflowExecutionStatus, readonly FactoryWorkflowExecutionStatus[]> = {
   queued: ["running", "cancelled", "failed"],
   running: ["waiting_approval", "completed", "failed", "cancelled"],
-  waiting_approval: ["running", "failed", "cancelled"],
+  waiting_approval: ["running", "completed", "failed", "cancelled"],
   completed: [],
   failed: [],
   cancelled: [],
@@ -35,12 +42,17 @@ const executionTransitions: Record<FactoryWorkflowExecutionStatus, readonly Fact
 const nodeExecutionTransitions: Record<FactoryWorkflowNodeExecutionStatus, readonly FactoryWorkflowNodeExecutionStatus[]> = {
   pending: ["ready", "skipped", "failed"],
   ready: ["running", "skipped", "failed"],
-  running: ["waiting_approval", "succeeded", "failed", "ready"],
+  // skipped: the run was cancelled or ended on another branch mid-task.
+  running: ["waiting_approval", "succeeded", "failed", "ready", "skipped"],
   waiting_approval: ["running", "succeeded", "failed", "skipped"],
   succeeded: [],
   failed: ["ready"],
   skipped: [],
 };
+
+export function isTerminalFactoryWorkflowExecutionStatus(status: FactoryWorkflowExecutionStatus): boolean {
+  return executionTransitions[status].length === 0;
+}
 
 export function canTransitionFactoryWorkflowExecution(
   from: FactoryWorkflowExecutionStatus,

@@ -3648,6 +3648,62 @@
       "when": 1796817251798,
       "tag": "0522_factory_workflow_executions",
       "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1797507920320,
+      "tag": "0523_factory_workflow_engine",
+      "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1797585628196,
+      "tag": "0524_factory_project_specs",
+      "breakpoints": true
+    },
+    {
+      "idx": 525,
+      "version": "7",
+      "when": 1797592935693,
+      "tag": "0525_factory_ai_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1797596768779,
+      "tag": "0526_factory_test_traceability",
+      "breakpoints": true
+    },
+    {
+      "idx": 527,
+      "version": "7",
+      "when": 1797598199435,
+      "tag": "0527_factory_architecture_decisions",
+      "breakpoints": true
+    },
+    {
+      "idx": 528,
+      "version": "7",
+      "when": 1797599786107,
+      "tag": "0528_factory_security_findings",
+      "breakpoints": true
+    },
+    {
+      "idx": 529,
+      "version": "7",
+      "when": 1797601647251,
+      "tag": "0529_factory_design",
+      "breakpoints": true
+    },
+    {
+      "idx": 530,
+      "version": "7",
+      "when": 1797603571096,
+      "tag": "0530_factory_releases",
+      "breakpoints": true
     }
   ]
 }

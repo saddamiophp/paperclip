@@ -95,6 +95,7 @@ export const DELIVERY_QUEUES = {
   localLoginCleanup: "local-login-cleanup",
   budgetEnforcement: "budget-enforcement",
   accounting: "cost-accounting",
+  factoryWorkflowExecutions: "factory-workflow-executions",
   taskDrainExpiry: "task-drain-expiry",
   controllerInstanceLease: "controller-instance-lease",
   agentLifecycle: "agent-lifecycle",

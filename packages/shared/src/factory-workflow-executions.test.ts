@@ -4,6 +4,7 @@ import {
   assertFactoryWorkflowNodeExecutionTransition,
   canTransitionFactoryWorkflowExecution,
   canTransitionFactoryWorkflowNodeExecution,
+  isTerminalFactoryWorkflowExecutionStatus,
 } from "./factory-workflow-executions.js";
 
 describe("factory workflow execution transitions", () => {
@@ -26,6 +27,17 @@ describe("factory workflow execution transitions", () => {
     expect(canTransitionFactoryWorkflowNodeExecution("failed", "ready")).toBe(true);
     expect(canTransitionFactoryWorkflowNodeExecution("succeeded", "ready")).toBe(false);
     expect(() => assertFactoryWorkflowNodeExecutionTransition("succeeded", "ready")).toThrow();
+  });
+
+  it("lets a run finish straight from an approval wait and reports terminal states", () => {
+    expect(canTransitionFactoryWorkflowExecution("waiting_approval", "completed")).toBe(true);
+    expect(isTerminalFactoryWorkflowExecutionStatus("completed")).toBe(true);
+    expect(isTerminalFactoryWorkflowExecutionStatus("cancelled")).toBe(true);
+    expect(isTerminalFactoryWorkflowExecutionStatus("waiting_approval")).toBe(false);
+  });
+
+  it("skips an in-flight node when its run ends elsewhere", () => {
+    expect(canTransitionFactoryWorkflowNodeExecution("running", "skipped")).toBe(true);
   });
 
   it("supports approval node suspension and continuation", () => {

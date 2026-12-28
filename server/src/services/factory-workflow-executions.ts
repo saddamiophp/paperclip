@@ -1,15 +1,55 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import {
+  agents,
   factoryWorkflowExecutions,
   factoryWorkflowNodeExecutions,
   factoryWorkflowVersions,
   factoryWorkflows,
+  heartbeatRuns,
+  issues,
   type Db,
 } from "@paperclipai/db";
 import { factoryWorkflowDefinitionSchema } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 
+export interface FactoryWorkflowNodeWork {
+  issue: { id: string; identifier: string | null; title: string; status: string };
+  agent: { id: string; name: string; status: string; icon: string | null } | null;
+  /** The heartbeat run executing the task right now, if any. */
+  run: { id: string; status: string } | null;
+}
+
 export function factoryWorkflowExecutionService(db: Db) {
+  /** The task, its assignee and its live run for each dispatched agent_task step. */
+  async function readNodeWork(companyId: string, issueIds: string[]) {
+    const work = new Map<string, FactoryWorkflowNodeWork>();
+    if (issueIds.length === 0) return work;
+    const rows = await db.select({
+      issueId: issues.id,
+      identifier: issues.identifier,
+      title: issues.title,
+      issueStatus: issues.status,
+      agentId: agents.id,
+      agentName: agents.name,
+      agentStatus: agents.status,
+      agentIcon: agents.icon,
+      runId: heartbeatRuns.id,
+      runStatus: heartbeatRuns.status,
+    })
+      .from(issues)
+      .leftJoin(agents, and(eq(agents.companyId, issues.companyId), eq(agents.id, issues.assigneeAgentId)))
+      .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.id, issues.executionRunId)))
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+    for (const row of rows) {
+      work.set(row.issueId, {
+        issue: { id: row.issueId, identifier: row.identifier, title: row.title, status: row.issueStatus },
+        agent: row.agentId ? { id: row.agentId, name: row.agentName ?? "Agent", status: row.agentStatus ?? "idle", icon: row.agentIcon ?? null } : null,
+        run: row.runId ? { id: row.runId, status: row.runStatus ?? "queued" } : null,
+      });
+    }
+    return work;
+  }
+
   return {
     async activate(companyId: string, workflowId: string) {
       const [workflow] = await db.select().from(factoryWorkflows).where(and(
@@ -129,7 +169,8 @@ export function factoryWorkflowExecutionService(db: Db) {
         eq(factoryWorkflowNodeExecutions.companyId, companyId),
         eq(factoryWorkflowNodeExecutions.executionId, executionId),
       )).orderBy(asc(factoryWorkflowNodeExecutions.createdAt), asc(factoryWorkflowNodeExecutions.nodeId));
-      return { ...execution, nodes };
+      const work = await readNodeWork(companyId, nodes.map((node) => node.issueId).filter((id): id is string => Boolean(id)));
+      return { ...execution, nodes: nodes.map((node) => ({ ...node, work: node.issueId ? work.get(node.issueId) ?? null : null })) };
     },
   };
 }

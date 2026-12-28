@@ -1,6 +1,6 @@
 # Workflow Designer — Prototype 1
 
-Status: graph contract, visual editor and server-side versioned draft persistence implemented
+Status: graph contract, visual editor, versioned persistence and the execution engine (Module 1) implemented
 Branch: feature/ai-software-factory
 
 ## Scope
@@ -70,14 +70,31 @@ Implemented in the Paperclip UI:
 - `PUT /companies/:companyId/factory-workflows/:id` appends a new immutable revision when `expectedVersion` matches the current version; stale writes return a conflict.
 - The existing prompt-based `workflows` table is intentionally not reused because its current routes are coupled to Experimental Cases.
 
+## Execution engine (Module 1)
+
+A run executes the workflow version that was current when it started, by dispatching into existing Paperclip primitives. No second agent runtime is involved.
+
+| Node | What the engine does | Finishes when |
+|---|---|---|
+| agent_task | Creates a Paperclip issue (status `todo`), assigned to the configured agent if it belongs to the company, and wakes that agent | Issue is `done` (success) or `cancelled` (failed attempt; retried with exponential backoff up to `maxAttempts`, then the run fails) |
+| approval | Creates a `request_board_approval` approval that appears in Approvals | Approved: continue. Rejected: the run ends with outcome `rejected`. Cancelled: the run fails |
+| condition | Evaluates the closed operator set against the run context | Immediately; the untaken branch is skipped |
+| parallel / join | Fans out; `all` joins wait for every branch to resolve, `any` joins continue on the first | Immediately |
+| end | Ends the run with its outcome (`completed`/`rejected` -> status `completed`, `failed` -> status `failed`); other in-flight branches are skipped | Immediately |
+
+- Condition fields read the run context: `priority` or `trigger.priority` reads the trigger payload; `nodes.<nodeId>.<key>` reads a finished node's output (for example `nodes.build.issueStatus`).
+- Trigger: a started run wakes the engine directly; afterwards only activity on an issue or approval a run is waiting on wakes it, plus the next retry deadline. Idle, the engine issues no queries. Startup runs one reconciliation pass, so runs resume after a restart.
+- Each advance locks the execution row and re-reads node state, so duplicate or concurrent wakes are safe.
+- Cancelling a run (`POST .../executions/:executionId/cancel`) skips its unfinished steps; issues and approvals it already created stay for people to close.
+- Activation, run start, cancellation, task dispatch, approval creation and run completion are recorded in the activity log.
+- Migration `0523_factory_workflow_engine.sql` adds `outcome` to executions and `issue_id` / `next_attempt_at` to node executions.
+
 ## Not implemented yet
 
-- Publish/activate lifecycle and approval workflow for activating definitions.
-- Node execution state machine, leases, retries at runtime and resume.
-- Paperclip issue/heartbeat/approval dispatch.
-- Live execution events and execution visualization.
-- Command Center.
-- Local build, typecheck, migration checks and test execution.
+- Approval-gated activation (activation is a direct board action today).
+- `project_created` and `webhook` triggers (only manual runs start).
+- Mapping approver roles to permission grants (any board user can decide a workflow approval today).
+- Live push updates in the designer (the runs panel refreshes every few seconds while a run is live).
 
 ## Next prototype gate
 

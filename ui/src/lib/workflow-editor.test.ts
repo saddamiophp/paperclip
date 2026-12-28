@@ -4,6 +4,8 @@ import {
   connectFactoryWorkflowNodes,
   createFactoryWorkflowNode,
   createStarterFactoryWorkflow,
+  factoryWorkflowNodesOverlap,
+  layoutFactoryWorkflow,
   moveFactoryWorkflowNode,
   removeFactoryWorkflowNode,
   validateFactoryWorkflow,
@@ -57,5 +59,30 @@ describe("workflow editor graph helpers", () => {
     const workflow = createStarterFactoryWorkflow("6b89f55e-f57e-44d6-a7dd-7dfc29b3e1a1");
     workflow.edges = [];
     expect(validateFactoryWorkflow(workflow).length).toBeGreaterThan(0);
+  });
+});
+
+describe("factory workflow auto layout", () => {
+  it("places nodes in columns by their longest path and removes overlaps", () => {
+    const workflow = createStarterFactoryWorkflow("6b89f55e-f57e-44d6-a7dd-7dfc29b3e1a1");
+    const stacked = workflow.nodes.map((node) => ({ ...node, position: { x: 0, y: 0 } }));
+    const size = { width: 244, height: 124 };
+    expect(factoryWorkflowNodesOverlap(stacked, size)).toBe(true);
+
+    const laid = layoutFactoryWorkflow(stacked, workflow.edges);
+    expect(laid.map((node) => node.position.x)).toEqual([60, 480, 900, 1320]);
+    expect(factoryWorkflowNodesOverlap(laid, size)).toBe(false);
+  });
+
+  it("stacks parallel branches in the same column", () => {
+    const nodes = ["a", "b", "c", "d"].map((id) => createFactoryWorkflowNode("parallel", id, { x: 0, y: 0 }));
+    const edges = [
+      { id: "1", source: "a", target: "b" }, { id: "2", source: "a", target: "c" },
+      { id: "3", source: "b", target: "d" }, { id: "4", source: "c", target: "d" },
+    ];
+    const laid = Object.fromEntries(layoutFactoryWorkflow(nodes, edges).map((node) => [node.id, node.position]));
+    expect(laid.b!.x).toBe(laid.c!.x);
+    expect(laid.b!.y).not.toBe(laid.c!.y);
+    expect(laid.d!.x).toBeGreaterThan(laid.b!.x);
   });
 });
