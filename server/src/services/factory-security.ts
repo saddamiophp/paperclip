@@ -1,8 +1,10 @@
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
   approvals,
   documents,
+  factoryGenerationJobs,
   factorySecurityEvents,
   factorySecurityFindings,
   factorySecurityRegisters,
@@ -12,11 +14,14 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  FACTORY_SECURITY_CHECK_ROLES,
   FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY,
   MAX_FACTORY_SECURITY_FINDINGS_PER_PROJECT,
   canChangeFactorySecurityStatus,
   factorySecurityFindingKey,
   factorySecurityFingerprint,
+  factorySecurityFixRoles,
+  isFactorySecurityFixable,
   isFactorySecurityResolved,
   parseFactorySecurityReport,
   summarizeFactorySecurity,
@@ -33,6 +38,9 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { factoryKnownRequirementKeys } from "./factory-decisions.js";
+import { securityCheckTaskDescription, securityFixTaskDescription, securityRoutingTaskDescription } from "./factory-generation-prompts.js";
+import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
+import { issueService } from "./issues.js";
 
 /**
  * AI Software Factory — security findings and their evidence trail.
@@ -52,6 +60,15 @@ type FindingRow = typeof factorySecurityFindings.$inferSelect;
 export interface FactorySecurityActor {
   userId: string | null;
 }
+
+export interface FactorySecurityDeps {
+  wakeup?: IssueAssignmentWakeupDeps["wakeup"];
+}
+
+const UNPICKABLE_AGENT_STATUSES = new Set(["terminated", "pending_approval", "paused"]);
+/** Task states in which a fix or re-check is still under way. */
+const CLOSED_TASK_STATUSES = new Set(["done", "cancelled"]);
+const BLOCKING_SEVERITIES = new Set(["critical", "high"]);
 
 const MAX_REPORT_DOCUMENTS_PER_IMPORT = 100;
 
@@ -100,7 +117,9 @@ function statusFields(to: FactorySecurityStatus, now: Date) {
   return { status: to, resolvedAt: isFactorySecurityResolved(to) ? now : null, updatedAt: now };
 }
 
-export function factorySecurityService(db: Db) {
+export function factorySecurityService(db: Db, deps: FactorySecurityDeps = {}) {
+  const issuesSvc = issueService(db);
+
   async function requireProject(companyId: string, projectId: string) {
     const [project] = await db.select({ id: projects.id, name: projects.name }).from(projects)
       .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId)));
@@ -256,13 +275,209 @@ export function factorySecurityService(db: Db) {
     return { imported, warnings };
   }
 
+  /** The first usable agent, by createdAt, whose role comes earliest in `roles`; `avoid` is used only when nobody else fits. */
+  async function agentByRoles(companyId: string, roles: readonly string[], avoid?: string | null) {
+    const rows = (await db.select({ id: agents.id, name: agents.name, role: agents.role, status: agents.status }).from(agents)
+      .where(eq(agents.companyId, companyId)).orderBy(asc(agents.createdAt)))
+      .filter((row) => !UNPICKABLE_AGENT_STATUSES.has(row.status));
+    for (const pool of [rows.filter((row) => row.id !== avoid), rows]) {
+      for (const role of roles) {
+        const match = pool.find((row) => row.role === role);
+        if (match) return match;
+      }
+    }
+    return null;
+  }
+
+  /** The project's latest delivery task (the manager's handover), so fixes show up as its subtasks. */
+  async function latestHandover(tx: Tx | Db, companyId: string, projectId: string) {
+    const [handover] = await tx.select({ issueId: factoryGenerationJobs.issueId, status: factoryGenerationJobs.status, agentId: factoryGenerationJobs.agentId })
+      .from(factoryGenerationJobs).where(and(
+        eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "handover"),
+      )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
+    return handover ?? null;
+  }
+
+  async function deliveryIssueId(tx: Tx | Db, companyId: string, projectId: string) {
+    return (await latestHandover(tx, companyId, projectId))?.issueId ?? null;
+  }
+
+  function wake(issue: { id: string; assigneeAgentId: string | null; status: string }, actor: FactorySecurityActor) {
+    if (!deps.wakeup) return;
+    void queueIssueAssignmentWakeup({
+      heartbeat: { wakeup: deps.wakeup },
+      issue,
+      reason: "issue_assigned",
+      mutation: "create",
+      contextSource: "factory_security.task",
+      requestedByActorType: "user",
+      requestedByActorId: actor.userId ?? "board",
+    });
+  }
+
+  async function taskStatus(tx: Tx | Db, issueId: string | null) {
+    if (!issueId) return null;
+    const [row] = await tx.select({ status: issues.status, identifier: issues.identifier, createdAt: issues.createdAt }).from(issues).where(eq(issues.id, issueId));
+    return row ?? null;
+  }
+
+  function findingForTask(finding: FindingRow) {
+    return {
+      key: finding.key, title: finding.title, severity: finding.severity, category: finding.category, location: finding.location,
+      description: finding.description, recommendation: finding.recommendation, requirementKeys: finding.requirementKeys,
+    };
+  }
+
+  /**
+   * Sends one finding to an agent to fix: a task under the delivery task,
+   * assigned by role. Returns null when the finding is not fixable or a fix
+   * is already under way.
+   */
+  async function dispatchFix(companyId: string, projectId: string, findingId: string, actor: FactorySecurityActor, options: { strict: boolean }) {
+    const project = await requireProject(companyId, projectId);
+    const preview = await findingFor(db, companyId, projectId, findingId);
+    // While the manager is delivering, it owns the plan: it folds the fix into the
+    // build task for code not written yet, or assigns a fix for code that exists.
+    const handover = await latestHandover(db, companyId, projectId);
+    const [manager] = handover?.status === "running" && handover.agentId
+      ? (await db.select({ id: agents.id, name: agents.name, status: agents.status }).from(agents).where(eq(agents.id, handover.agentId)))
+        .filter((row) => !UNPICKABLE_AGENT_STATUSES.has(row.status))
+      : [];
+    const routed = Boolean(manager);
+    const agent = manager ?? await agentByRoles(companyId, factorySecurityFixRoles(preview.category));
+    if (!agent) {
+      throw unprocessable("Add an engineer or DevOps agent to fix security findings.", { code: "no_fix_agent" });
+    }
+    const [deliveryIssue] = handover?.issueId
+      ? await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, handover.issueId))
+      : [];
+    const publications: ActivityPublication[] = [];
+    const created = await db.transaction(async (tx) => {
+      const finding = await findingFor(tx, companyId, projectId, findingId, true);
+      if (!isFactorySecurityFixable(finding.status)) {
+        if (options.strict) throw conflict(`${finding.key} is ${finding.status.replace(/_/g, " ")}; only open findings can be sent for a fix.`);
+        return null;
+      }
+      // In progress after a fix task finished: a build task owns the fix now; reopen it to send again.
+      if (finding.status === "in_progress" && finding.fixIssueId) {
+        if (options.strict) throw conflict(`${finding.key} is already being fixed in delivery. Reopen it to send it again.`);
+        return null;
+      }
+      const current = await taskStatus(tx, finding.fixIssueId);
+      if (current && !CLOSED_TASK_STATUSES.has(current.status)) {
+        if (options.strict) throw conflict(`${finding.key} already has a fix task (${current.identifier ?? "open"}).`);
+        return null;
+      }
+      const issue = await issuesSvc.create(companyId, {
+        title: (routed ? `Plan the fix for ${finding.key}: ${finding.title}` : `Fix ${finding.key}: ${finding.title}`).slice(0, 250),
+        description: routed
+          ? securityRoutingTaskDescription({ projectName: project.name, finding: findingForTask(finding), deliveryIssue: deliveryIssue?.identifier ?? null })
+          : securityFixTaskDescription({ projectName: project.name, finding: findingForTask(finding) }),
+        status: "todo",
+        priority: BLOCKING_SEVERITIES.has(finding.severity) ? "high" : "medium",
+        projectId,
+        parentId: await deliveryIssueId(tx, companyId, projectId),
+        assigneeAgentId: agent.id,
+        createdByUserId: actor.userId,
+      }, tx);
+      await tx.update(factorySecurityFindings).set({ fixIssueId: issue.id, checkIssueId: null, updatedAt: new Date() })
+        .where(eq(factorySecurityFindings.id, finding.id));
+      await tx.insert(factorySecurityEvents).values({
+        companyId, projectId, findingId: finding.id, type: "evidence", actorUserId: actor.userId,
+        note: routed
+          ? `Sent to ${agent.name} to plan the fix into delivery (${issue.identifier ?? "a new task"}).`
+          : `Sent to ${agent.name} to fix in ${issue.identifier ?? "a new task"}.`,
+      });
+      await logActivity(tx as unknown as Db, {
+        companyId, ...actorFields(actor), action: "factory_security.fix_requested", entityType: "project", entityId: projectId,
+        details: { findingId: finding.id, key: finding.key, issueId: issue.id, agentId: agent.id, routedToManager: routed },
+      }, publications);
+      return issue;
+    });
+    for (const publication of publications) publishActivity(publication);
+    if (created) wake({ id: created.id, assigneeAgentId: created.assigneeAgentId ?? null, status: created.status }, actor);
+    return created;
+  }
+
+  /**
+   * A fixed finding whose fix came from a fix task gets a re-check task, once
+   * per fix, assigned to a security-minded agent other than the fixer.
+   */
+  async function ensureChecks(companyId: string, projectId: string) {
+    const due = await db.select({ id: factorySecurityFindings.id }).from(factorySecurityFindings).where(and(
+      eq(factorySecurityFindings.companyId, companyId), eq(factorySecurityFindings.projectId, projectId), eq(factorySecurityFindings.status, "fixed"),
+    ));
+    if (due.length === 0) return;
+    const project = await requireProject(companyId, projectId);
+    for (const { id } of due) {
+      const publications: ActivityPublication[] = [];
+      const created = await db.transaction(async (tx) => {
+        const finding = await findingFor(tx, companyId, projectId, id, true);
+        if (finding.status !== "fixed" || !finding.fixIssueId) return null;
+        // One re-check per fix: a check created after the finding was last marked fixed counts.
+        const check = await taskStatus(tx, finding.checkIssueId);
+        if (check && check.createdAt >= finding.updatedAt) return null;
+        // The task that reported the fix: the fix task, or the build task the manager folded it into.
+        const [fixedEvent] = await tx.select({ sourceIssueId: factorySecurityEvents.sourceIssueId, actorAgentId: factorySecurityEvents.actorAgentId })
+          .from(factorySecurityEvents)
+          .where(and(eq(factorySecurityEvents.findingId, finding.id), eq(factorySecurityEvents.type, "status_changed"), eq(factorySecurityEvents.toStatus, "fixed")))
+          .orderBy(desc(factorySecurityEvents.createdAt)).limit(1);
+        const fixIssueId = fixedEvent?.sourceIssueId ?? finding.fixIssueId;
+        const fix = await tx.select({ assigneeAgentId: issues.assigneeAgentId, identifier: issues.identifier }).from(issues).where(eq(issues.id, fixIssueId));
+        const agent = await agentByRoles(companyId, FACTORY_SECURITY_CHECK_ROLES, fixedEvent?.actorAgentId ?? fix[0]?.assigneeAgentId);
+        if (!agent) return null;
+        const issue = await issuesSvc.create(companyId, {
+          title: `Re-check ${finding.key}: ${finding.title}`.slice(0, 250),
+          description: securityCheckTaskDescription({ projectName: project.name, finding: findingForTask(finding), fixIssue: fix[0]?.identifier ?? null }),
+          status: "todo",
+          priority: BLOCKING_SEVERITIES.has(finding.severity) ? "high" : "medium",
+          projectId,
+          parentId: await deliveryIssueId(tx, companyId, projectId),
+          assigneeAgentId: agent.id,
+          createdByUserId: null,
+        }, tx);
+        // Keep updatedAt: it marks when the finding was fixed.
+        await tx.update(factorySecurityFindings).set({ checkIssueId: issue.id }).where(eq(factorySecurityFindings.id, finding.id));
+        await tx.insert(factorySecurityEvents).values({
+          companyId, projectId, findingId: finding.id, type: "evidence",
+          note: `Sent to ${agent.name} to re-check the fix in ${issue.identifier ?? "a new task"}.`,
+        });
+        await logActivity(tx as unknown as Db, {
+          companyId, actorType: "system", actorId: "factory-security", action: "factory_security.check_requested", entityType: "project", entityId: projectId,
+          details: { findingId: finding.id, key: finding.key, issueId: issue.id, agentId: agent.id },
+        }, publications);
+        return issue;
+      });
+      for (const publication of publications) publishActivity(publication);
+      if (created) wake({ id: created.id, assigneeAgentId: created.assigneeAgentId ?? null, status: created.status }, { userId: null });
+    }
+  }
+
   async function read(companyId: string, projectId: string) {
     const project = await requireProject(companyId, projectId);
     await reconcileRiskReviews(companyId, projectId);
     const importReport = await importTaskFindings(companyId, projectId);
-    const findings = await db.select().from(factorySecurityFindings)
+    await ensureChecks(companyId, projectId);
+    const fixIssues = alias(issues, "fix_issues");
+    const checkIssues = alias(issues, "check_issues");
+    const fixAgents = alias(agents, "fix_agents");
+    const checkAgents = alias(agents, "check_agents");
+    const rows = await db.select({
+      finding: factorySecurityFindings,
+      fixTask: { id: fixIssues.id, identifier: fixIssues.identifier, title: fixIssues.title, status: fixIssues.status, agentName: fixAgents.name },
+      checkTask: { id: checkIssues.id, identifier: checkIssues.identifier, title: checkIssues.title, status: checkIssues.status, agentName: checkAgents.name },
+    }).from(factorySecurityFindings)
+      .leftJoin(fixIssues, eq(fixIssues.id, factorySecurityFindings.fixIssueId))
+      .leftJoin(fixAgents, eq(fixAgents.id, fixIssues.assigneeAgentId))
+      .leftJoin(checkIssues, eq(checkIssues.id, factorySecurityFindings.checkIssueId))
+      .leftJoin(checkAgents, eq(checkAgents.id, checkIssues.assigneeAgentId))
       .where(and(eq(factorySecurityFindings.companyId, companyId), eq(factorySecurityFindings.projectId, projectId)))
       .orderBy(asc(factorySecurityFindings.number));
+    const findings = rows.map((row) => row.finding);
+    const tasks = new Map(rows.map((row) => [row.finding.id, {
+      fixTask: row.fixTask?.id ? row.fixTask : null,
+      checkTask: row.checkTask?.id ? row.checkTask : null,
+    }]));
     const events = await db.select({
       id: factorySecurityEvents.id,
       findingId: factorySecurityEvents.findingId,
@@ -285,7 +500,7 @@ export function factorySecurityService(db: Db) {
     const { keys } = await factoryKnownRequirementKeys(db, companyId, projectId);
     return {
       project,
-      findings: findings.map((finding) => ({ ...finding, events: events.filter((event) => event.findingId === finding.id) })),
+      findings: findings.map((finding) => ({ ...finding, ...tasks.get(finding.id)!, events: events.filter((event) => event.findingId === finding.id) })),
       summary: summarizeFactorySecurity(findings),
       requirementKeys: [...keys].sort(),
       importWarnings: importReport.warnings.slice(0, 20),
@@ -429,6 +644,26 @@ export function factorySecurityService(db: Db) {
       });
       for (const publication of publications) publishActivity(publication);
       return read(companyId, projectId);
+    },
+
+    /** Sends one finding to an agent to fix. */
+    async requestFix(companyId: string, projectId: string, findingId: string, actor: FactorySecurityActor) {
+      await dispatchFix(companyId, projectId, findingId, actor, { strict: true });
+      return read(companyId, projectId);
+    },
+
+    /** Sends every open critical and high finding without a fix under way to agents. */
+    async requestBlockingFixes(companyId: string, projectId: string, actor: FactorySecurityActor) {
+      await requireProject(companyId, projectId);
+      const blocking = await db.select({ id: factorySecurityFindings.id }).from(factorySecurityFindings).where(and(
+        eq(factorySecurityFindings.companyId, companyId), eq(factorySecurityFindings.projectId, projectId),
+        inArray(factorySecurityFindings.severity, ["critical", "high"]), inArray(factorySecurityFindings.status, ["open", "in_progress"]),
+      )).orderBy(asc(factorySecurityFindings.number));
+      let sent = 0;
+      for (const { id } of blocking) {
+        if (await dispatchFix(companyId, projectId, id, actor, { strict: false })) sent += 1;
+      }
+      return { ...(await read(companyId, projectId)), sent };
     },
 
     /** Per-project security summary for the Command Center. */

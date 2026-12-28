@@ -38,6 +38,7 @@ import type {
   FactoryIdeaAnswers,
   FactoryIdeaQuestion,
   FactoryLearningProposal,
+  FactorySrdVersion,
   FactoryIdeaStage,
   ReviseFactoryIdeaSrdInput,
   StartFactoryIdeaInput,
@@ -224,7 +225,18 @@ export interface FactorySecurityFinding {
   resolvedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** The agent task fixing this finding, and the one re-checking the latest fix. */
+  fixTask: FactorySecurityTask | null;
+  checkTask: FactorySecurityTask | null;
   events: FactorySecurityEvent[];
+}
+
+export interface FactorySecurityTask {
+  id: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  agentName: string | null;
 }
 
 export interface FactorySecurity {
@@ -356,6 +368,8 @@ export interface FactoryIdeaState {
   };
   delivery: { issueId: string; identifier: string | null; status: string | null; tasks: Record<string, number>; total: number } | null;
   /** The latest board approval the manager linked to its delivery task, such as the production release. */
+  /** Where agents write the code: the project's primary workspace. Delivery waits for one. */
+  workspace: { id: string; name: string; sourceType: string; cwd: string | null; repoUrl: string | null } | null;
   releaseApproval: FactoryIdeaApproval | null;
   /** Hires the manager asked for from its delivery task (Paperclip hire approvals). */
   hireRequests: Array<{ id: string; status: string; name: string | null; role: string | null; decisionNote: string | null; createdAt: string }>;
@@ -443,6 +457,10 @@ export const factoryProjectsApi = {
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/srd/revise`, input),
   restartHandover: (companyId: string, projectId: string) =>
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/handover`, {}),
+  workspaceReady: (companyId: string, projectId: string) =>
+    api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/workspace-ready`, {}),
+  srdVersions: (companyId: string, projectId: string) =>
+    api.get<FactorySrdVersion[]>(`${base(companyId, projectId)}/idea/srd/versions`),
   restartRetrospective: (companyId: string, projectId: string) =>
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/retrospective`, {}),
   generation: (companyId: string, projectId: string) =>
@@ -495,6 +513,10 @@ export const factoryProjectsApi = {
     api.post<FactorySecurity>(`${base(companyId, projectId)}/security/findings/${findingId}/status`, input),
   addSecurityEvidence: (companyId: string, projectId: string, findingId: string, input: AddFactorySecurityEvidenceInput) =>
     api.post<FactorySecurity>(`${base(companyId, projectId)}/security/findings/${findingId}/evidence`, input),
+  requestSecurityFix: (companyId: string, projectId: string, findingId: string) =>
+    api.post<FactorySecurity>(`${base(companyId, projectId)}/security/findings/${findingId}/fix`, {}),
+  requestBlockingSecurityFixes: (companyId: string, projectId: string) =>
+    api.post<FactorySecurity & { sent: number }>(`${base(companyId, projectId)}/security/fix-blocking`, {}),
   requestSecurityRiskAcceptance: (companyId: string, projectId: string, findingId: string, input: RequestFactorySecurityRiskAcceptanceInput) =>
     api.post<FactorySecurity>(`${base(companyId, projectId)}/security/findings/${findingId}/accept-risk`, input),
   generateDesignBrief: (companyId: string, projectId: string, input: StartFactoryDesignBriefGenerationInput) =>

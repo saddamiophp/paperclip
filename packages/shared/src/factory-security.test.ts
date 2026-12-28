@@ -27,6 +27,10 @@ describe("factory security findings", () => {
     expect(canChangeFactorySecurityStatus("fixed", "verified", "agent")).toBe(false);
     expect(canChangeFactorySecurityStatus("open", "false_positive", "agent")).toBe(false);
     expect(canChangeFactorySecurityStatus("verified", "fixed", "agent")).toBe(false);
+    // A re-check may reopen a fix that does not hold, but never verify or reopen a verified one.
+    expect(canChangeFactorySecurityStatus("fixed", "open", "agent")).toBe(true);
+    expect(canChangeFactorySecurityStatus("verified", "open", "agent")).toBe(false);
+    expect(canChangeFactorySecurityStatus("accepted_risk", "open", "agent")).toBe(false);
 
     expect(canChangeFactorySecurityStatus("fixed", "verified", "user")).toBe(true);
     expect(canChangeFactorySecurityStatus("open", "verified", "user")).toBe(false);
@@ -65,7 +69,7 @@ describe("factory security findings", () => {
     ]);
     expect(warnings).toEqual([
       'Removed unknown requirement keys from "SQL injection in search": REQ-404.',
-      "Ignored the status of SEC-001: agents can only set in_progress or fixed.",
+      "Ignored the status of SEC-001: agents can only set in_progress, fixed, or open (to reopen a fix that does not hold).",
       'Ignored entry 5: unknown finding "SEC-999".',
       expect.stringContaining("Ignored entry 6: a new finding needs a title and a severity"),
       "Ignored entry 7: an update to SEC-001 needs a status or evidence.",

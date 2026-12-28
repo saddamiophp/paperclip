@@ -512,6 +512,24 @@ export function ideaSrdTaskDescription(input: {
   ].join("\n");
 }
 
+export interface HandoverWorkspace {
+  name: string;
+  sourceType: string;
+  cwd: string | null;
+  repoUrl: string | null;
+}
+
+export function describeWorkspace(workspace: HandoverWorkspace): string {
+  const parts = [
+    workspace.repoUrl ? `Repository: ${workspace.repoUrl}` : null,
+    workspace.cwd ? `Folder: \`${workspace.cwd}\`` : null,
+  ].filter(Boolean);
+  const empty = workspace.repoUrl
+    ? "If the repository does not exist yet, create it (with the GitHub tools you have, or ask the board) before the setup task."
+    : "If the folder is empty, the setup task creates the project there.";
+  return [`Project workspace **${workspace.name}**. ${parts.join(" · ")}`, empty].join("\n");
+}
+
 export interface HandoverTeamMember {
   id: string;
   name: string;
@@ -527,10 +545,15 @@ export function handoverTaskDescription(input: {
   srd: string;
   requirements: FactoryRequirementBaselineEntry[];
   team: HandoverTeamMember[];
+  workspace?: HandoverWorkspace | null;
 }): string {
   return [
     `You are the Workflow Automation Manager for the software project **${input.projectName}**.`,
     `The Software Requirements Document (SRD) v${input.srdVersion} below has been approved. Your job is to get this software built, tested and deployed by the team's agents, and to keep this task open until it is.`,
+    "",
+    "## Where the code lives",
+    input.workspace ? describeWorkspace(input.workspace) : "_No project workspace is set yet. Do not assign build work until the board adds one on the project page._",
+    "Every build task works in this workspace. Make **project setup** (repository, scaffold, CI) the first task; every other build task is blocked by it.",
     "",
     "## How to run delivery",
     "1. Turn the SRD's delivery plan into concrete tasks: each small enough for one agent, with a clear outcome, the REQ keys it delivers and the acceptance criteria to meet.",
@@ -634,4 +657,96 @@ export function retrospectiveTaskDescription(input: {
       ? input.skills.map((skill) => `- \`${skill.slug}\` — ${skill.name} (id \`${skill.id}\`)${skill.description ? `: ${skill.description.slice(0, 160)}` : ""}`).join("\n")
       : "_The company has no skills yet; propose new ones._",
   ].join("\n");
+}
+
+export interface SecurityFindingForTask {
+  key: string;
+  title: string;
+  severity: string;
+  category: string;
+  location: string;
+  description: string;
+  recommendation: string;
+  requirementKeys: string[];
+}
+
+function securityFindingBlock(finding: SecurityFindingForTask): string {
+  return [
+    `**${finding.key}** · ${finding.severity} · ${finding.category.replace(/_/g, " ")}${finding.requirementKeys.length ? ` · ${finding.requirementKeys.join(", ")}` : ""}`,
+    finding.location ? `Location: ${finding.location}` : null,
+    "",
+    "### Risk",
+    finding.description || "_Not described._",
+    "",
+    "### Recommendation",
+    finding.recommendation || "_No recommendation given; choose the standard fix and explain it._",
+  ].filter((line) => line !== null).join("\n");
+}
+
+function securityReportExample(entry: Record<string, unknown>): string {
+  return ["```json", JSON.stringify({ findings: [entry] }, null, 1), "```"].join("\n");
+}
+
+export function securityFixTaskDescription(input: { projectName: string; finding: SecurityFindingForTask }): string {
+  const { finding } = input;
+  return [
+    `Fix security finding ${finding.key} in **${input.projectName}**: ${finding.title}`,
+    "",
+    securityFindingBlock(finding),
+    "",
+    "## What to do",
+    `1. When you start, write an issue document on this task with key \`${FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY}\`:`,
+    securityReportExample({ finding: finding.key, status: "in_progress", evidence: "Started: <your plan in one line>" }),
+    "2. Make the fix in the project's code and infrastructure, following the recommendation. If the recommendation does not fit the code as built, apply the safest equivalent and explain why.",
+    "3. Add tests that prove the risk is closed (for example the negative tests the recommendation names), and run them.",
+    `4. Update the same document (one entry for ${finding.key}) to report the fix:`,
+    securityReportExample({ finding: finding.key, status: "fixed", evidence: "What changed, the tests that prove it, and the commit or PR link." }),
+    "5. Mark this task **done**. Another agent re-checks the fix and a person verifies it; do not mark it verified yourself.",
+    "",
+    "Do not change the approved scope beyond what the fix needs. If the fix needs a decision (cost, a product change or access you do not have), ask in a comment and set the task to blocked.",
+  ].join("\n");
+}
+
+export function securityCheckTaskDescription(input: { projectName: string; finding: SecurityFindingForTask; fixIssue: string | null }): string {
+  const { finding } = input;
+  return [
+    `Re-check the fix for security finding ${finding.key} in **${input.projectName}**: ${finding.title}`,
+    input.fixIssue ? `The fix was made in ${input.fixIssue}; read its comments and the evidence it reported.` : "Read the evidence reported on the finding.",
+    "",
+    securityFindingBlock(finding),
+    "",
+    "## What to do",
+    "1. Check the code, configuration and tests yourself. Try the attack the risk describes, or the closest safe equivalent, and confirm the recommendation's tests exist and pass.",
+    `2. Write an issue document on this task with key \`${FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY}\` with your result.`,
+    "   If the fix holds:",
+    securityReportExample({ finding: finding.key, evidence: "Re-check passed: what you checked and how." }),
+    "   If it does not hold, reopen the finding:",
+    securityReportExample({ finding: finding.key, status: "open", evidence: "Re-check failed: what is still exposed and why." }),
+    "3. Mark this task **done**. A person makes the final verification; do not mark the finding verified.",
+  ].join("\n");
+}
+
+/**
+ * A security finding sent while the manager is delivering: the manager decides
+ * whether it becomes acceptance criteria of a build task (code not written
+ * yet) or a fix task for an engineer (code exists).
+ */
+export function securityRoutingTaskDescription(input: { projectName: string; finding: SecurityFindingForTask; deliveryIssue: string | null }): string {
+  const { finding } = input;
+  return [
+    `Route security finding ${finding.key} into delivery of **${input.projectName}**: ${finding.title}`,
+    input.deliveryIssue ? `It belongs to your delivery task ${input.deliveryIssue}.` : "",
+    "",
+    securityFindingBlock(finding),
+    "",
+    "## What to do",
+    "1. Find the task that builds (or built) the code this finding is about.",
+    "2. **If that code is not written yet**, add the recommendation to that task as acceptance criteria (edit its description or add a comment), and add this instruction to it:",
+    `   "When done, report ${finding.key} as fixed in a \`${FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY}\` document on this task, with the tests that prove it."`,
+    "   If no task covers it, create one as a subtask of the delivery task.",
+    "3. **If the code already exists**, create a fix subtask of the delivery task for the best-suited agent, with the risk, the recommendation and the same reporting instruction.",
+    `4. Then write a \`${FACTORY_SECURITY_FINDINGS_DOCUMENT_KEY}\` document on **this** task marking the finding in progress, naming the task that will fix it:`,
+    securityReportExample({ finding: finding.key, status: "in_progress", evidence: "Folded into <task> as acceptance criteria" }),
+    "5. Mark this task **done**. Do not report the finding fixed yourself; the task that changes the code does that, and a re-check follows.",
+  ].filter((line) => line !== "").join("\n");
 }

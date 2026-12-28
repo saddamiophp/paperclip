@@ -3718,6 +3718,13 @@
       "when": 1798448401463,
       "tag": "0532_factory_retrospective",
       "breakpoints": true
+    },
+    {
+      "idx": 533,
+      "version": "7",
+      "when": 1798455422092,
+      "tag": "0533_factory_security_fix_tasks",
+      "breakpoints": true
     }
   ]
 }

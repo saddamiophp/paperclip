@@ -58,7 +58,7 @@ export function factoryProjectRoutes(db: Db) {
   const access = accessService(db);
   const testing = factoryTestingService(db);
   const decisions = factoryDecisionService(db);
-  const security = factorySecurityService(db);
+  const security = factorySecurityService(db, { wakeup: (agentId, opts) => heartbeatService(db).wakeup(agentId, opts) });
   const design = factoryDesignService(db);
   const releases = factoryReleaseService(db);
   const generation = factoryGenerationService(db, { wakeup: (agentId, opts) => heartbeatService(db).wakeup(agentId, opts) });
@@ -165,6 +165,16 @@ export function factoryProjectRoutes(db: Db) {
   router.post("/companies/:companyId/projects/:projectId/factory/idea/handover", async (req, res) => {
     const { companyId, projectId } = await writableProject(req);
     res.status(202).json(await generation.restartHandover(companyId, projectId));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/workspace-ready", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.json(await generation.workspaceReady(companyId, projectId, boardActor(req)));
+  });
+
+  router.get("/companies/:companyId/projects/:projectId/factory/idea/srd/versions", async (req, res) => {
+    const { companyId, projectId } = await readableProject(req);
+    res.json(await generation.srdVersions(companyId, projectId));
   });
 
   router.post("/companies/:companyId/projects/:projectId/factory/idea/retrospective", async (req, res) => {
@@ -311,6 +321,16 @@ export function factoryProjectRoutes(db: Db) {
   router.post("/companies/:companyId/projects/:projectId/factory/security/findings/:findingId/evidence", validate(addFactorySecurityEvidenceSchema), async (req, res) => {
     const { companyId, projectId } = await writableProject(req);
     res.status(201).json(await security.addEvidence(companyId, projectId, uuid.parse(req.params.findingId), boardActor(req), req.body));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/security/findings/:findingId/fix", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await security.requestFix(companyId, projectId, uuid.parse(req.params.findingId), boardActor(req)));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/security/fix-blocking", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await security.requestBlockingFixes(companyId, projectId, boardActor(req)));
   });
 
   router.post("/companies/:companyId/projects/:projectId/factory/security/findings/:findingId/accept-risk", validate(requestFactorySecurityRiskAcceptanceSchema), async (req, res) => {

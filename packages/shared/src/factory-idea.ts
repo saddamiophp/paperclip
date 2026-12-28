@@ -219,3 +219,68 @@ export function parseFactoryRetrospective(markdown: string): FactoryRetrospectiv
   }
   return { body: markdown.trim(), proposals: [], warnings: markdown.trim() ? ["The retrospective has no proposals JSON block."] : [] };
 }
+
+/** One SRD version as the drafting agent wrote it, for history and comparison. */
+export interface FactorySrdVersion {
+  version: number;
+  /** The SRD text without its requirements JSON block. */
+  body: string;
+  requirements: CreateFactoryRequirementInput[];
+  /** The reviewer's change request this version answers; null for the first draft. */
+  feedback: string | null;
+  agentId: string | null;
+  agentName: string | null;
+  createdAt: string | Date;
+  approved: boolean;
+  current: boolean;
+}
+
+export interface FactoryRequirementChange {
+  title: string;
+  /** What differs: priority, kind, description or acceptance criteria. */
+  fields: Array<"priority" | "kind" | "description" | "acceptanceCriteria">;
+  before: CreateFactoryRequirementInput;
+  after: CreateFactoryRequirementInput;
+}
+
+export interface FactoryRequirementComparison {
+  added: CreateFactoryRequirementInput[];
+  removed: CreateFactoryRequirementInput[];
+  changed: FactoryRequirementChange[];
+  unchanged: number;
+}
+
+function requirementMatchKey(title: string) {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * Compares two versions' requirements. Keys are reassigned on every draft, so
+ * requirements are matched by title (ignoring case and punctuation).
+ */
+export function compareFactoryRequirements(
+  previous: CreateFactoryRequirementInput[],
+  next: CreateFactoryRequirementInput[],
+): FactoryRequirementComparison {
+  const before = new Map(previous.map((requirement) => [requirementMatchKey(requirement.title), requirement]));
+  const seen = new Set<string>();
+  const result: FactoryRequirementComparison = { added: [], removed: [], changed: [], unchanged: 0 };
+  for (const after of next) {
+    const key = requirementMatchKey(after.title);
+    const old = before.get(key);
+    if (!old || seen.has(key)) {
+      result.added.push(after);
+      continue;
+    }
+    seen.add(key);
+    const fields: FactoryRequirementChange["fields"] = [];
+    if (old.priority !== after.priority) fields.push("priority");
+    if (old.kind !== after.kind) fields.push("kind");
+    if ((old.description ?? "").trim() !== (after.description ?? "").trim()) fields.push("description");
+    if (JSON.stringify(old.acceptanceCriteria ?? []) !== JSON.stringify(after.acceptanceCriteria ?? [])) fields.push("acceptanceCriteria");
+    if (fields.length > 0) result.changed.push({ title: after.title, fields, before: old, after });
+    else result.unchanged += 1;
+  }
+  for (const [key, old] of before) if (!seen.has(key)) result.removed.push(old);
+  return result;
+}

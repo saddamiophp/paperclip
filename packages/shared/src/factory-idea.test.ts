@@ -5,6 +5,7 @@ import {
   parseFactoryIdeaQuestions,
   parseFactoryIdeaSrd,
   parseFactoryRetrospective,
+  compareFactoryRequirements,
   pruneFactoryIdeaAnswers,
   startFactoryIdeaSchema,
 } from "./factory-idea.js";
@@ -115,5 +116,22 @@ describe("parseFactoryRetrospective", () => {
       body: "All went well.", proposals: [], warnings: ["The retrospective has no proposals JSON block."],
     });
     expect(parseFactoryRetrospective("").warnings).toEqual([]);
+  });
+});
+
+describe("compareFactoryRequirements", () => {
+  const req = (title: string, extra: Partial<{ priority: "must" | "should"; description: string; acceptanceCriteria: string[] }> = {}) => ({
+    title, description: extra.description ?? "", kind: "functional" as const, priority: extra.priority ?? "must", acceptanceCriteria: extra.acceptanceCriteria ?? ["works"],
+  });
+
+  it("matches by title and reports added, removed and changed requirements", () => {
+    const result = compareFactoryRequirements(
+      [req("Users can log in"), req("Export to CSV"), req("Dark mode", { priority: "should" })],
+      [req("users can log in!"), req("Dark mode", { priority: "must", acceptanceCriteria: ["toggle", "persists"] }), req("Invite teammates")],
+    );
+    expect(result.added.map((item) => item.title)).toEqual(["Invite teammates"]);
+    expect(result.removed.map((item) => item.title)).toEqual(["Export to CSV"]);
+    expect(result.changed).toEqual([expect.objectContaining({ title: "Dark mode", fields: ["priority", "acceptanceCriteria"] })]);
+    expect(result.unchanged).toBe(1);
   });
 });

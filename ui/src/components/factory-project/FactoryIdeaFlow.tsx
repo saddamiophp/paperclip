@@ -10,6 +10,8 @@ import { costsApi } from "../../api/costs";
 import { factoryProjectsApi, type FactoryGenerationJob, type FactoryIdeaState } from "../../api/factory-projects";
 import { cn, formatCents, projectUrl } from "../../lib/utils";
 import { MarkdownBody } from "../MarkdownBody";
+import { FactorySrdVersions } from "./FactorySrdVersions";
+import { FactoryWorkspaceSetup } from "./FactoryWorkspaceSetup";
 
 const POLL_MS = 5_000;
 /** Stages where an agent or an approval is moving the project, so the page refreshes itself. */
@@ -240,7 +242,10 @@ function SrdDocument({ state, open }: { state: FactoryIdeaState; open: boolean }
   );
 }
 
-function SrdReview({ state, busy, onApprove, onRevise }: {
+function SrdReview({ companyId, projectId, state, busy, onApprove, onRevise, onState }: {
+  companyId: string;
+  projectId: string;
+  onState: (next: FactoryIdeaState) => void;
   state: FactoryIdeaState;
   busy: boolean;
   onApprove: () => void;
@@ -259,6 +264,8 @@ function SrdReview({ state, busy, onApprove, onRevise }: {
       {state.srd.reviewNote ? <p className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">Reviewer note: {state.srd.reviewNote}</p> : null}
       <Warnings job={state.jobs.srd} />
       <FailedJob job={state.jobs.srd} what="SRD revision" />
+      <FactoryWorkspaceSetup companyId={companyId} projectId={projectId} state={state} onSaved={onState} />
+      <FactorySrdVersions companyId={companyId} projectId={projectId} srdVersion={state.srd.version} />
       <SrdDocument state={state} open />
       {inApproval ? null : (
         <div className="space-y-1.5">
@@ -476,9 +483,10 @@ function Lessons({ state, busy, onRestart, onDecide }: {
   );
 }
 
-function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLessons, onDecide }: {
+function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLessons, onDecide, onState }: {
   companyId: string;
   projectId: string;
+  onState: (next: FactoryIdeaState) => void;
   state: FactoryIdeaState;
   busy: boolean;
   onRestart: () => void;
@@ -501,8 +509,9 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
         </p>
         <ProjectSpend companyId={companyId} projectId={projectId} projectName={state.project.name} />
       </div>
+      <FactoryWorkspaceSetup companyId={companyId} projectId={projectId} state={state} onSaved={onState} />
       {state.stage === "handing_over" && !state.agents.manager ? <MissingAgent role="PM" purpose="act as the Workflow Automation Manager" /> : null}
-      {state.stage === "handing_over" && state.agents.manager && !restartable ? <Working text={`Handing over to ${state.agents.manager.name}…`} job={handover} /> : null}
+      {state.stage === "handing_over" && state.agents.manager && state.workspace && !restartable ? <Working text={`Handing over to ${state.agents.manager.name}…`} job={handover} /> : null}
       <FailedJob job={restartable ? handover : null} what="delivery task" />
       {state.releaseApproval ? (
         <ReleaseDecision
@@ -542,6 +551,7 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
         </div>
       ) : null}
       <SrdDocument state={state} open={false} />
+      <FactorySrdVersions companyId={companyId} projectId={projectId} srdVersion={state.srd.version} />
     </div>
   );
 }
@@ -625,6 +635,9 @@ export function FactoryIdeaFlow({ companyId, projectId, onProjectName }: { compa
         {stage === "srd_review" || stage === "srd_in_approval" ? (
           <SrdReview
             key={`srd-${state.srd.version}`}
+            companyId={companyId}
+            projectId={projectId}
+            onState={setState}
             state={state}
             busy={busy}
             onRevise={(feedback) => run(() => factoryProjectsApi.reviseIdeaSrd(companyId, projectId, { feedback }))}
@@ -648,6 +661,7 @@ export function FactoryIdeaFlow({ companyId, projectId, onProjectName }: { compa
             busy={busy}
             onRestart={() => run(() => factoryProjectsApi.restartHandover(companyId, projectId))}
             onRestartLessons={() => run(() => factoryProjectsApi.restartRetrospective(companyId, projectId))}
+            onState={setState}
             onDecide={(approvalId, decision, note) => run(async () => {
               if (decision === "approve") await approvalsApi.approve(approvalId, note || undefined);
               else await approvalsApi.reject(approvalId, note);

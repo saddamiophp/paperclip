@@ -35,11 +35,21 @@ Each finding has a stable key: `SEC-001`, `SEC-002` and so on. A key is never re
 | Move a finding to *in progress* or *fixed* | ✓ (only from open or in progress) | ✓ |
 | Verify a fix (only from fixed; a note on how it was verified is required) | — | ✓ |
 | Mark a finding as a false positive (a reason is required) | — | ✓ |
-| Reopen a finding | — | ✓ |
+| Reopen a finding | Only a *fixed* one, when a re-check shows the fix does not hold | ✓ |
 | Accept a risk | — | Request it; the board decides |
 | Add evidence (a note and an optional link) | ✓ | ✓ |
 
 **Accepting a risk** needs a rationale of at least 20 characters. It creates a board approval and puts the finding in *risk in review*, where its status cannot change. If the board approves, the finding becomes an *accepted risk*. If the board rejects or cancels, the finding returns to the status it had before the request.
+
+## Fixing with agents
+
+People don't write the fixes; agents do. A person decides which findings to send, and makes the final verification.
+
+- **Fix with agent** (on an open or in-progress finding) creates a fix task in the project. The task is a subtask of the manager's delivery task when there is one, so delivery progress counts it. It is assigned by role: configuration, dependency and logging findings go to `devops` first, then `engineer`; everything else goes to `engineer` first, then `cto`, `devops`, `general`. The task carries the risk, the recommendation and the requirement keys. It tells the agent to report *in progress* and then *fixed* with evidence (tests, commit or PR) in a `security-findings` document on the task. A finding has one fix task at a time; once that task is done or cancelled, the finding can be sent again.
+- **While the manager is delivering, fixes go through the manager.** If the latest delivery task is running, "Fix with agent" creates a "Plan the fix" task for the manager instead of a fix task. Most findings come from the design review, before the code exists. The manager adds the recommendation as acceptance criteria to the build task that writes that code, or creates a fix subtask if the code exists. It then reports the finding *in progress*. The build task reports *fixed*, and the re-check names whichever task reported the fix. A finding in progress after its planning task is done cannot be sent again until it is reopened.
+- **Send N blocking to agents** sends every open critical and high finding that has no fix under way.
+- **Automatic re-check.** When a finding with a fix task becomes *fixed*, the next read of the Security tab creates one re-check task. It goes to a `security`, `cto`, `qa`, `engineer` or `general` agent, other than the fixer when possible. The re-checker reports "Re-check passed" as evidence, or reopens the finding with status `open` if the fix does not hold. Reopening clears the way for another fix, and each new fix gets a new re-check.
+- **Verification stays with people.** Neither the fixer nor the re-checker can mark a finding *verified*. The card shows the fix and re-check tasks with their status, and their reports appear in the evidence trail.
 
 ## How agents report
 
@@ -95,6 +105,8 @@ All routes are under `/api/companies/:companyId/projects/:projectId/factory/`. T
 | POST | `security/findings/:findingId/status` | `{ status, note, url? }` |
 | POST | `security/findings/:findingId/evidence` | `{ note, url? }` |
 | POST | `security/findings/:findingId/accept-risk` | `{ rationale }`. Creates a board approval. |
+| POST | `security/findings/:findingId/fix` | Send the finding to a role-picked agent to fix. 409 when it is not open or a fix is under way; 422 when there is no engineer or DevOps agent. |
+| POST | `security/fix-blocking` | Send every open critical and high finding without a fix under way. Returns the register plus `sent`. |
 | POST | `generation/security-review` | Start an AI review `{ agentId, feedback? }`. |
 
 ## Data

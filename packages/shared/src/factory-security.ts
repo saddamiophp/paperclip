@@ -131,12 +131,30 @@ export const startFactorySecurityReviewSchema = z.object({
 export type StartFactorySecurityReviewInput = z.infer<typeof startFactorySecurityReviewSchema>;
 
 /**
- * Whether a status change is allowed. Agents may only start or finish work on
- * a finding; verifying a fix and dismissing a report are people's calls.
+ * Whether a status change is allowed. Agents may start or finish work on a
+ * finding, and reopen a fix that a re-check found does not hold; verifying a
+ * fix and dismissing a report are people's calls.
  */
+/** Roles, in order of preference, for fixing a finding: infrastructure and supply-chain work goes to DevOps first. */
+export function factorySecurityFixRoles(category: FactorySecurityCategory): readonly string[] {
+  return category === "configuration" || category === "dependency" || category === "logging"
+    ? ["devops", "engineer", "cto", "general"]
+    : ["engineer", "cto", "devops", "general"];
+}
+
+/** Roles, in order of preference, for re-checking a fix. */
+export const FACTORY_SECURITY_CHECK_ROLES = ["security", "cto", "qa", "engineer", "general"] as const;
+
+/** Findings open for fixing by an agent. */
+export function isFactorySecurityFixable(status: FactorySecurityStatus): boolean {
+  return status === "open" || status === "in_progress";
+}
+
 export function canChangeFactorySecurityStatus(from: FactorySecurityStatus, to: FactorySecurityStatus, by: "agent" | "user"): boolean {
   if (from === to || from === "risk_review" || to === "risk_review" || to === "accepted_risk") return false;
-  if (by === "agent") return (to === "in_progress" || to === "fixed") && (from === "open" || from === "in_progress");
+  if (by === "agent") {
+    return ((to === "in_progress" || to === "fixed") && (from === "open" || from === "in_progress")) || (to === "open" && from === "fixed");
+  }
   if (to === "verified") return from === "fixed";
   if (to === "open") return true;
   return !isFactorySecurityResolved(from) || from === "false_positive";
@@ -155,7 +173,7 @@ export interface FactorySecurityNewFindingReport extends CreateFactorySecurityFi
 export interface FactorySecurityUpdateReport {
   kind: "update";
   findingKey: string;
-  status: "in_progress" | "fixed" | null;
+  status: "open" | "in_progress" | "fixed" | null;
   evidence: string;
 }
 
@@ -193,9 +211,9 @@ export function parseFactorySecurityReport(
         warnings.push(`Ignored entry ${index + 1}: unknown finding "${findingKey}".`);
         return;
       }
-      const status = pick(value.status, ["in_progress", "fixed"] as const);
+      const status = pick(value.status, ["open", "in_progress", "fixed"] as const);
       if (value.status !== undefined && value.status !== null && !status) {
-        warnings.push(`Ignored the status of ${findingKey}: agents can only set in_progress or fixed.`);
+        warnings.push(`Ignored the status of ${findingKey}: agents can only set in_progress, fixed, or open (to reopen a fix that does not hold).`);
       }
       if (!status && !evidence) {
         warnings.push(`Ignored entry ${index + 1}: an update to ${findingKey} needs a status or evidence.`);

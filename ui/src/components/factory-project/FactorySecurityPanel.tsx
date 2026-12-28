@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { CircleAlert, Download, ExternalLink, FileCheck2, Lock, Pencil, Plus, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Bot, CircleAlert, Download, ExternalLink, FileCheck2, Lock, Pencil, Plus, SearchCheck, ShieldAlert, ShieldCheck, Wrench } from "lucide-react";
 import {
   FACTORY_SECURITY_CATEGORIES,
   FACTORY_SECURITY_SEVERITIES,
   canChangeFactorySecurityStatus,
   formatFactorySecurityReport,
+  isFactorySecurityFixable,
   isFactorySecurityResolved,
   type CreateFactorySecurityFindingInput,
   type FactorySecurityCategory,
@@ -18,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "../../lib/utils";
 import { StatusBadge } from "../StatusBadge";
-import { factoryProjectsApi, type FactorySecurity, type FactorySecurityEvent, type FactorySecurityFinding } from "../../api/factory-projects";
+import { factoryProjectsApi, type FactorySecurity, type FactorySecurityEvent, type FactorySecurityFinding, type FactorySecurityTask } from "../../api/factory-projects";
 
 const STATUS_BADGE: Record<FactorySecurityStatus, { status: string; label: string }> = {
   open: { status: "todo", label: "open" },
@@ -74,6 +75,28 @@ function actorLabel(event: FactorySecurityEvent) {
 function eventLabel(event: FactorySecurityEvent) {
   if (event.type === "status_changed" && event.toStatus) return `${STATUS_BADGE[event.fromStatus ?? "open"]?.label ?? event.fromStatus} → ${STATUS_BADGE[event.toStatus].label}`;
   return { reported: "Reported", reported_again: "Reported again", evidence: "Evidence", updated: "Edited", status_changed: "Status changed" }[event.type];
+}
+
+const CLOSED_TASK_STATUSES = new Set(["done", "cancelled"]);
+
+/** Whether an agent can be sent to fix this finding now: open, with no fix already under way. */
+function canSendFix(finding: FactorySecurityFinding) {
+  if (!isFactorySecurityFixable(finding.status)) return false;
+  // In progress with a finished fix task: a build task owns the fix now.
+  if (finding.status === "in_progress" && finding.fixTask) return false;
+  return !finding.fixTask || CLOSED_TASK_STATUSES.has(finding.fixTask.status);
+}
+
+function TaskLine({ icon: Icon, label, task }: { icon: typeof Wrench; label: string; task: FactorySecurityTask }) {
+  return (
+    <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+      <Icon className="h-3.5 w-3.5" />
+      <span>{label}</span>
+      <Link to={`/issues/${task.identifier ?? task.id}`} className="font-mono text-primary hover:underline">{task.identifier ?? "task"}</Link>
+      {task.agentName ? <span>· {task.agentName}</span> : null}
+      <span>· {task.status.replace(/_/g, " ")}</span>
+    </p>
+  );
 }
 
 function FindingForm({
@@ -176,6 +199,7 @@ function FindingCard({
   onCancelAction,
   onSubmitAction,
   onEdit,
+  onFix,
 }: {
   finding: FactorySecurityFinding;
   busy: boolean;
@@ -184,6 +208,7 @@ function FindingCard({
   onCancelAction: () => void;
   onSubmitAction: (action: Action, note: string, url: string) => void;
   onEdit: () => void;
+  onFix: () => void;
 }) {
   const badge = STATUS_BADGE[finding.status];
   const transitions = (["in_progress", "fixed", "verified", "false_positive", "open"] as const)
@@ -209,10 +234,28 @@ function FindingCard({
       {finding.riskRationale && (finding.status === "risk_review" || finding.status === "accepted_risk") ? (
         <p className="mt-2 whitespace-pre-wrap text-sm"><span className="text-xs text-muted-foreground">Risk rationale:</span> {finding.riskRationale}</p>
       ) : null}
+      {finding.fixTask || finding.checkTask ? (
+        <div className="mt-2 space-y-0.5">
+          {finding.fixTask ? <TaskLine icon={Wrench} label={finding.fixTask.title?.startsWith("Plan the fix") ? "Planned by" : "Fix"} task={finding.fixTask} /> : null}
+          {finding.checkTask ? <TaskLine icon={SearchCheck} label="Re-check" task={finding.checkTask} /> : null}
+          {finding.status === "fixed" ? (
+            <p className="text-xs text-muted-foreground">
+              {finding.checkTask && CLOSED_TASK_STATUSES.has(finding.checkTask.status)
+                ? "Re-checked: read the result in the evidence trail, then verify the fix."
+                : "Waiting for the re-check. You make the final verification."}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="mt-3 flex flex-wrap gap-1.5">
         {finding.status === "risk_review" && finding.approvalId ? (
           <Button size="sm" variant="outline" asChild><Link to={`/approvals/${finding.approvalId}`}><Lock className="mr-1.5 h-3.5 w-3.5" />Open approval</Link></Button>
+        ) : null}
+        {canSendFix(finding) ? (
+          <Button size="sm" disabled={busy || action !== null} onClick={onFix}>
+            <Bot className="mr-1.5 h-3.5 w-3.5" />{finding.fixTask ? "Fix again with agent" : "Fix with agent"}
+          </Button>
         ) : null}
         {transitions.map((to) => (
           <Button key={to} size="sm" variant={to === "verified" ? "default" : "outline"} disabled={busy || action !== null} onClick={() => onAction({ kind: "status", to })}>
@@ -264,6 +307,7 @@ export function FactorySecurityPanel({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const { summary, findings } = data;
+  const sendable = findings.filter((finding) => (finding.severity === "critical" || finding.severity === "high") && canSendFix(finding)).length;
   const visible = findings
     .filter((finding) => filter === "all" || (filter === "resolved") === isFactorySecurityResolved(finding.status))
     .sort((a, b) => FACTORY_SECURITY_SEVERITIES.indexOf(a.severity) - FACTORY_SECURITY_SEVERITIES.indexOf(b.severity) || a.number - b.number);
@@ -323,6 +367,18 @@ export function FactorySecurityPanel({
             {summary.awaitingVerification > 0 ? <span>{summary.awaitingVerification} fixed, awaiting verification</span> : null}
           </p>
         </div>
+        {sendable > 0 ? (
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() => void run(async () => {
+              const result = await factoryProjectsApi.requestBlockingSecurityFixes(companyId, projectId);
+              return result;
+            }, `Sent ${sendable} blocking finding${sendable === 1 ? "" : "s"} to agents to fix.`)}
+          >
+            <Bot className="mr-1.5 h-3.5 w-3.5" />Send {sendable} blocking to agents
+          </Button>
+        ) : null}
         <Button size="sm" variant="outline" onClick={downloadReport} disabled={findings.length === 0}><Download className="mr-1.5 h-3.5 w-3.5" />Evidence report</Button>
         <Button size="sm" onClick={() => { setEditing("new"); setMessage(null); }} disabled={busy || editing !== null}><Plus className="mr-1.5 h-3.5 w-3.5" />Report finding</Button>
       </div>
@@ -381,6 +437,7 @@ export function FactorySecurityPanel({
             onCancelAction={() => setAction(null)}
             onSubmitAction={(next, note, url) => submitAction(finding, next, note, url)}
             onEdit={() => { setEditing(finding.id); setMessage(null); }}
+            onFix={() => void run(() => factoryProjectsApi.requestSecurityFix(companyId, projectId, finding.id), `${finding.key} sent to an agent to fix.`)}
           />
         ))}
       </section>

@@ -59,6 +59,10 @@ export const factorySecurityFindings = pgTable(
     sourceIssueId: uuid("source_issue_id").references(() => issues.id, { onDelete: "set null" }),
     reportedByAgentId: uuid("reported_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     reportedByUserId: text("reported_by_user_id"),
+    /** The agent task that fixes this finding, if one was sent. */
+    fixIssueId: uuid("fix_issue_id").references(() => issues.id, { onDelete: "set null" }),
+    /** The agent task that re-checks the latest fix. */
+    checkIssueId: uuid("check_issue_id").references(() => issues.id, { onDelete: "set null" }),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

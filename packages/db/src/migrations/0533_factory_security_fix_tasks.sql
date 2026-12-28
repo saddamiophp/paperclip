@@ -1,0 +1,5 @@
+-- paperclip:migration-compat online_compatible: only adds two nullable columns with set-null foreign keys to factory_security_findings, a table added by the unreleased Factory feature; the previous release never reads or writes them.
+ALTER TABLE "factory_security_findings" ADD COLUMN "fix_issue_id" uuid;--> statement-breakpoint
+ALTER TABLE "factory_security_findings" ADD COLUMN "check_issue_id" uuid;--> statement-breakpoint
+ALTER TABLE "factory_security_findings" ADD CONSTRAINT "factory_security_findings_fix_issue_id_issues_id_fk" FOREIGN KEY ("fix_issue_id") REFERENCES "public"."issues"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "factory_security_findings" ADD CONSTRAINT "factory_security_findings_check_issue_id_issues_id_fk" FOREIGN KEY ("check_issue_id") REFERENCES "public"."issues"("id") ON DELETE set null ON UPDATE no action;

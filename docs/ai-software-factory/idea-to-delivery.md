@@ -24,10 +24,12 @@ The server derives the stage from the records (`GET /companies/:companyId/projec
 - **Stable keys.** The SRD prompt names the first key (for example REQ-004), so the SRD text and the imported keys match. Keys are never reused across drafts.
 - **The SRD stands in for the SLD.** Handoff, decisions and security reviews accept an approved SRD when no SLD is approved.
 - **One handover per approval.** Reading the page starts the handover once the SRD is approved. If the delivery task fails or is cancelled, a person restarts it (`POST …/factory/idea/handover`).
+- **No workspace, no delivery.** The handover starts only when the project has a workspace, so agents have somewhere to write code. A person sets it on the SRD or Delivery step: a local folder (`local_path` with `cwd`) or a repository (`git_repo` with `repoUrl`; `owner/name` becomes a GitHub URL). It is saved through Paperclip's project workspace API as the primary workspace. The handover prompt names the workspace and makes project setup the first task. If delivery is already running, `POST …/factory/idea/workspace-ready` posts the workspace on the delivery task and wakes the manager.
 - **Agents are picked by role.** The drafter is the first active agent with role `cto`, then `pm`, `researcher`, `ceo` or `general`. The manager is the first with role `pm`, then `ceo`, `cto` or `general`. Paused agents are skipped. An `agentId` in the request overrides the pick.
 - **Two human gates.** The SRD approval starts delivery; the production release approval lets it ship.
 - **Records start on their own.** Approving the SRD also starts the test plan (QA role, falling back to engineer, then cto) and the security review (security role, falling back to cto, engineer or devops), once per approval. Design (designer role) and decisions (cto role) start on demand. No record asks you to choose an agent.
 - **No separate test plan approval.** The release check "Test plan covers every must-have requirement" passes with an approved plan, or with a written plan that covers every must-have. The checks that every must-have passes its tests and nothing fails still apply. The production release card shows these checks live, so the release sign-off is where the tests are reviewed. Submitting the plan for its own approval is still possible, for stricter QA.
+- **SRD versions are comparable.** Each SRD version is the drafting agent's `srd` document on its own task, kept by Paperclip's document revisions, so there is no separate copy. `GET …/factory/idea/srd/versions` lists them, newest first, with the change request each one answers. The page shows the requirements added, removed and changed between any two versions, matched by title because keys are reassigned on every draft. "Compare the text" opens Paperclip's document diff.
 - **Delivery records are optional.** Tests, Security and Release (plus the optional Design and Decisions) sit under "Delivery records" on the project page. They show what agents report as they deliver. Nothing in the flow waits on them. The hand-built Workflow tab was removed, because the manager plans the work. Release readiness requires the SRD, not an SLD.
 
 ## After the handover
@@ -50,5 +52,7 @@ Not rebuilt, because Paperclip already has them: Jira and Figma (connected apps)
 | POST | `/idea/srd/revise` | `{ feedback, agentId? }` |
 | POST | `/idea/handover` | |
 | POST | `/idea/retrospective` | |
+| GET | `/idea/srd/versions` | |
+| POST | `/idea/workspace-ready` | |
 
 Approving uses the existing `POST …/factory/documents/srd/submit` and then `POST /approvals/:id/approve`.

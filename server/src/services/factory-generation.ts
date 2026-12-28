@@ -17,6 +17,7 @@ import {
   issueApprovals,
   issues,
   projectAccessMembers,
+  projectWorkspaces,
   projects,
   type Db,
 } from "@paperclipai/db";
@@ -35,6 +36,7 @@ import {
   type AnswerFactoryIdeaInput,
   type FactoryIdeaQuestion,
   type FactoryIdeaStage,
+  type FactorySrdVersion,
   type ReviseFactoryIdeaSrdInput,
   type StartFactoryIdeaInput,
   FACTORY_GENERATION_DOCUMENT_KEYS,
@@ -65,7 +67,7 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { documentService } from "./documents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueService } from "./issues.js";
-import { decisionsTaskDescription, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, retrospectiveTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
+import { decisionsTaskDescription, describeWorkspace, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, retrospectiveTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
 import { applyFactoryRequirementBaseline } from "./factory-projects.js";
 import { factorySupersedableDecisionKeys, replaceFactoryDraftDecisions } from "./factory-decisions.js";
 import { importFactoryDesignBriefDraft } from "./factory-design.js";
@@ -826,6 +828,9 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
     if (latest?.status === "running") return null;
     if (latest && latest.createdAt >= srd.approvedAt && !options.force) return null;
+    // No workspace, nowhere to write code: delivery waits until the board adds one.
+    const workspace = await projectWorkspace(companyId, projectId);
+    if (!workspace) return null;
     const manager = await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES);
     if (!manager) return null;
     await requireDraftingAgent(companyId, project, manager.id);
@@ -850,6 +855,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
           srd: srd.approvedBody,
           requirements: (spec?.approvedBaseline ?? []) as FactoryRequirementBaselineEntry[],
           team,
+          workspace,
         }),
       });
     } catch (error) {
@@ -887,6 +893,18 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         if (status !== 409 && status !== 422 && code !== "23505") throw error;
       }
     }
+  }
+
+  /** The project's primary workspace (or its first), where agents write the code. */
+  async function projectWorkspace(companyId: string, projectId: string) {
+    const [row] = await db.select({
+      id: projectWorkspaces.id, name: projectWorkspaces.name, sourceType: projectWorkspaces.sourceType,
+      cwd: projectWorkspaces.cwd, repoUrl: projectWorkspaces.repoUrl,
+    }).from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)))
+      .orderBy(desc(projectWorkspaces.isPrimary), asc(projectWorkspaces.createdAt))
+      .limit(1);
+    return row ?? null;
   }
 
   /**
@@ -990,9 +1008,10 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       .from(factoryRequirements)
       .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
       .orderBy(asc(factoryRequirements.number));
-    const [drafter, manager] = await Promise.all([
+    const [drafter, manager, workspace] = await Promise.all([
       findAgentByRoles(companyId, FACTORY_IDEA_DRAFTER_ROLES),
       findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES),
+      projectWorkspace(companyId, projectId),
     ]);
     let delivery: { issueId: string; identifier: string | null; status: string | null; tasks: Record<string, number>; total: number } | null = null;
     if (jobs.handover?.issueId) {
@@ -1068,6 +1087,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         manager: manager ? { id: manager.id, name: manager.name, role: manager.role } : null,
       },
       delivery,
+      workspace,
       releaseApproval,
       hireRequests,
       learning,
@@ -1163,8 +1183,91 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       if (!(await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES))) {
         throw unprocessable("Add an agent with the PM role to act as the Workflow Automation Manager.", { code: "no_manager_agent" });
       }
+      if (!(await projectWorkspace(companyId, projectId))) {
+        throw unprocessable("Set up the project workspace (a local folder or a repository) before handing over.", { code: "no_workspace" });
+      }
       const job = await ensureHandover(companyId, projectId, { force: true });
       if (!job) throw conflict("A delivery task is already running for this project.");
+      return ideaState(companyId, projectId);
+    },
+
+    /**
+     * Every SRD version the drafting agent wrote, newest first. Each version
+     * is the agent's document on its own drafting task (kept with Paperclip's
+     * document revisions), so the history needs no copy of its own.
+     */
+    async srdVersions(companyId: string, projectId: string): Promise<FactorySrdVersion[]> {
+      await requireProject(companyId, projectId);
+      await reconcileJobs(companyId, projectId);
+      const { srd } = await readIdeaRecords(companyId, projectId);
+      const rows = await db.select({ job: factoryGenerationJobs, agentName: agents.name }).from(factoryGenerationJobs)
+        .leftJoin(agents, eq(agents.id, factoryGenerationJobs.agentId))
+        .where(and(
+          eq(factoryGenerationJobs.companyId, companyId),
+          eq(factoryGenerationJobs.projectId, projectId),
+          eq(factoryGenerationJobs.kind, "idea_srd"),
+          eq(factoryGenerationJobs.status, "imported"),
+        ))
+        .orderBy(desc(factoryGenerationJobs.createdAt));
+      const versions: FactorySrdVersion[] = [];
+      for (const { job, agentName } of rows) {
+        const version = Number((job.result as { version?: unknown } | null)?.version ?? 0);
+        if (!job.issueId || !version) continue;
+        const document = await documentsSvc.getIssueDocumentByKey(job.issueId, FACTORY_GENERATION_DOCUMENT_KEYS.srd);
+        if (!document?.body) continue;
+        const draft = parseFactoryIdeaSrd(document.body);
+        versions.push({
+          version,
+          body: draft.body,
+          requirements: draft.requirements,
+          feedback: job.feedback,
+          agentId: job.agentId,
+          agentName: agentName ?? null,
+          createdAt: job.finishedAt ?? job.createdAt,
+          approved: Boolean(srd?.approvedAt) && srd?.approvedVersion === version,
+          current: srd?.version === version,
+        });
+      }
+      return versions;
+    },
+
+    /**
+     * Called after the board adds a workspace. A delivery already under way is
+     * told where the code lives, and its manager is woken; otherwise the
+     * handover starts now.
+     */
+    async workspaceReady(companyId: string, projectId: string, actor: FactoryGenerationActor) {
+      await requireProject(companyId, projectId);
+      await reconcileJobs(companyId, projectId);
+      const workspace = await projectWorkspace(companyId, projectId);
+      if (!workspace) throw conflict("This project has no workspace yet.");
+      const jobs = await latestJobs(companyId, projectId);
+      const handover = jobs.handover;
+      if (handover?.status === "running" && handover.issueId) {
+        const body = [
+          "**The project workspace is ready.**",
+          describeWorkspace(workspace),
+          "",
+          "Continue delivery: make project setup the first task in this workspace, then unblock the build tasks. Tasks that were blocked because there was no code location can resume.",
+        ].join("\n");
+        const comment = await issuesSvc.addComment(handover.issueId, body, actor.userId ? { userId: actor.userId } : {}) as { id?: string } | undefined;
+        await logActivity(db, {
+          companyId, ...actorFields(actor), action: "factory_idea.workspace_ready", entityType: "project", entityId: projectId,
+          details: { workspaceId: workspace.id, issueId: handover.issueId },
+        });
+        if (deps.wakeup && handover.agentId) {
+          void queueIssueAssignmentWakeup({
+            heartbeat: { wakeup: deps.wakeup },
+            issue: { id: handover.issueId, assigneeAgentId: handover.agentId, status: handover.issueStatus ?? "in_progress" },
+            reason: "issue_commented",
+            mutation: "comment",
+            contextSource: "factory_idea.workspace_ready",
+            requestedByActorType: "user",
+            requestedByActorId: actor.userId ?? "board",
+            wakeCommentId: comment?.id ?? null,
+          });
+        }
+      }
       return ideaState(companyId, projectId);
     },
 

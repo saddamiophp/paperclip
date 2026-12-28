@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, companies, createDb, factoryProjectDocuments, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, createDb, factoryGenerationJobs, factoryProjectDocuments, issues, projects } from "@paperclipai/db";
 import type { FactoryIntakeAnswers } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
@@ -94,7 +94,7 @@ describeEmbeddedPostgres("factory security findings", () => {
     await writeReport(task.id, [{ finding: "SEC-001", status: "fixed", evidence: "Parameterised query, PR #12" }, { finding: "SEC-002", status: "verified" }]);
     const fixed = await security.read(companyId, projectId);
     expect(fixed.findings.map((row) => row.status)).toEqual(["fixed", "open"]);
-    expect(fixed.importWarnings).toEqual(expect.arrayContaining([expect.stringContaining("agents can only set in_progress or fixed")]));
+    expect(fixed.importWarnings).toEqual(expect.arrayContaining([expect.stringContaining("agents can only set in_progress, fixed, or open")]));
     expect(fixed.summary).toMatchObject({ blocking: 1, awaitingVerification: 1 });
 
     // A person verifies; a later scan from another task finds the same issue again: a regression.
@@ -193,6 +193,97 @@ describeEmbeddedPostgres("factory security findings", () => {
       ["SEC-002", "high", []],
     ]);
     expect(await generation.handoff(companyId, projectId)).toMatchObject({ securityBlocking: 2 });
+  });
+
+  it("sends findings to agents to fix, re-checks each fix and leaves verification to people", async () => {
+    const { companyId, projectId } = await newProject();
+    const make = (title: string, severity: "high" | "medium", category: "injection" | "configuration") => security.createFinding(companyId, projectId, actor, {
+      title, severity, category, description: `${title} risk`, location: "app", recommendation: `Fix ${title}`, requirementKeys: [],
+    });
+    const injection = await make("SQL injection in search", "high", "injection");
+    const oidc = await make("OIDC trust too broad", "high", "configuration");
+    const headers = await make("Weak CSP", "medium", "configuration");
+
+    // Without an engineer or DevOps agent there is nobody to send the fix to.
+    await expect(security.requestFix(companyId, projectId, injection.id, actor)).rejects.toMatchObject({ status: 422 });
+
+    const insertAgent = async (name: string, role: string) => (await db.insert(agents).values({ companyId, name, role, adapterType: "process", status: "idle" }).returning())[0]!;
+    const engineer = await insertAgent("Software Engineer", "engineer");
+    const devops = await insertAgent("DevOps Engineer", "devops");
+    const architect = await insertAgent("Solution Architect", "cto");
+    // Fixes become subtasks of the delivery task. With delivery finished, the code exists: fixes go straight to engineers.
+    const [delivery] = await db.insert(issues).values({ companyId, projectId, title: "Deliver Invoicing", status: "done" }).returning();
+    await db.insert(factoryGenerationJobs).values({ companyId, projectId, kind: "handover", issueId: delivery!.id, agentId: architect.id, status: "imported", finishedAt: new Date() });
+
+    const sent = await security.requestFix(companyId, projectId, injection.id, actor);
+    const injectionRow = sent.findings.find((row) => row.id === injection.id)!;
+    expect(injectionRow.fixTask).toMatchObject({ agentName: "Software Engineer", status: "todo" });
+    const [fixTask] = await db.select().from(issues).where(eq(issues.id, injectionRow.fixTask!.id));
+    expect(fixTask).toMatchObject({ assigneeAgentId: engineer.id, parentId: delivery!.id, projectId, priority: "high", title: "Fix SEC-001: SQL injection in search" });
+    expect(fixTask!.description).toContain("Fix SQL injection in search");
+    expect(fixTask!.description).toContain('"status": "fixed"');
+    await expect(security.requestFix(companyId, projectId, injection.id, actor)).rejects.toMatchObject({ status: 409 });
+
+    // Send every blocking finding: only the high one without a fix goes, to DevOps for a configuration issue.
+    const bulk = await security.requestBlockingFixes(companyId, projectId, actor);
+    expect(bulk.sent).toBe(1);
+    expect(bulk.findings.find((row) => row.id === oidc.id)!.fixTask).toMatchObject({ agentName: "DevOps Engineer" });
+    expect(bulk.findings.find((row) => row.id === headers.id)!.fixTask).toBeNull();
+    expect((await db.select().from(issues).where(eq(issues.title, "Fix SEC-002: OIDC trust too broad")))[0]!.assigneeAgentId).toBe(devops.id);
+
+    // The engineer reports the fix on its task; a re-check goes to someone else, once.
+    await writeReport(fixTask!.id, [{ finding: "SEC-001", status: "fixed", evidence: "Parameterised, tests added" }]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, fixTask!.id));
+    const fixed = (await security.read(companyId, projectId)).findings.find((row) => row.id === injection.id)!;
+    expect(fixed.status).toBe("fixed");
+    expect(fixed.checkTask).toMatchObject({ agentName: "Solution Architect" });
+    const [checkTask] = await db.select().from(issues).where(eq(issues.id, fixed.checkTask!.id));
+    expect(checkTask).toMatchObject({ assigneeAgentId: architect.id, parentId: delivery!.id, title: "Re-check SEC-001: SQL injection in search" });
+    expect(checkTask!.description).toContain(fixTask!.identifier ?? "Read the evidence");
+    expect((await security.read(companyId, projectId)).findings.find((row) => row.id === injection.id)!.checkTask!.id).toBe(checkTask!.id);
+
+    // The re-check finds the fix does not hold and reopens it; it cannot verify.
+    await writeReport(checkTask!.id, [{ finding: "SEC-001", status: "open", evidence: "Re-check failed: sort param still raw" }]);
+    const reopened = (await security.read(companyId, projectId)).findings.find((row) => row.id === injection.id)!;
+    expect(reopened.status).toBe("open");
+
+    // Fix again: a new fix task, and a new re-check after the next fix.
+    const again = (await security.requestFix(companyId, projectId, injection.id, actor)).findings.find((row) => row.id === injection.id)!;
+    expect(again.fixTask!.id).not.toBe(fixTask!.id);
+    expect(again.checkTask).toBeNull();
+    await writeReport(again.fixTask!.id, [{ finding: "SEC-001", status: "fixed", evidence: "Sort allow-list" }]);
+    const refixed = (await security.read(companyId, projectId)).findings.find((row) => row.id === injection.id)!;
+    expect(refixed.checkTask!.id).not.toBe(checkTask!.id);
+    await writeReport(refixed.checkTask!.id, [{ finding: "SEC-001", status: "verified", evidence: "Re-check passed" }]);
+    const checked = await security.read(companyId, projectId);
+    expect(checked.findings.find((row) => row.id === injection.id)!.status).toBe("fixed");
+
+    // Verification stays a person's call.
+    const verified = await security.changeStatus(companyId, projectId, injection.id, actor, { status: "verified", note: "Reviewed the re-check" });
+    expect(verified.findings.find((row) => row.id === injection.id)!.status).toBe("verified");
+    const actions = (await db.select({ action: activityLog.action }).from(activityLog).where(eq(activityLog.companyId, companyId))).map((row) => row.action);
+    expect(actions).toEqual(expect.arrayContaining(["factory_security.fix_requested", "factory_security.check_requested"]));
+
+    // While a manager is delivering, the manager plans the fix into the build instead.
+    const manager = await insertAgent("Workflow Automation Manager", "pm");
+    const [running] = await db.insert(issues).values({ companyId, projectId, title: "Deliver Invoicing v2", status: "in_progress", identifier: `DEL-${randomUUID().slice(0, 6)}` }).returning();
+    await db.insert(factoryGenerationJobs).values({ companyId, projectId, kind: "handover", issueId: running!.id, agentId: manager.id });
+    const routed = (await security.requestFix(companyId, projectId, headers.id, actor)).findings.find((row) => row.id === headers.id)!;
+    expect(routed.fixTask).toMatchObject({ agentName: "Workflow Automation Manager", title: "Plan the fix for SEC-003: Weak CSP" });
+    const [planTask] = await db.select().from(issues).where(eq(issues.id, routed.fixTask!.id));
+    expect(planTask).toMatchObject({ assigneeAgentId: manager.id, parentId: running!.id });
+    expect(planTask!.description).toContain("If that code is not written yet");
+    // The manager folds it into a build task; it cannot be sent again while that task owns it.
+    await writeReport(planTask!.id, [{ finding: "SEC-003", status: "in_progress", evidence: "Folded into T10" }]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, planTask!.id));
+    await security.read(companyId, projectId);
+    await expect(security.requestFix(companyId, projectId, headers.id, actor)).rejects.toMatchObject({ status: 409 });
+    // The build task reports the fix; the re-check names that task.
+    const buildTask = await newTask(companyId, projectId);
+    await writeReport(buildTask.id, [{ finding: "SEC-003", status: "fixed", evidence: "Nonce CSP" }]);
+    const csp = (await security.read(companyId, projectId)).findings.find((row) => row.id === headers.id)!;
+    const [cspCheck] = await db.select().from(issues).where(eq(issues.id, csp.checkTask!.id));
+    expect(cspCheck!.description).toContain(`The fix was made in ${buildTask.identifier}`);
   });
 
   it("keeps findings company-scoped", async () => {

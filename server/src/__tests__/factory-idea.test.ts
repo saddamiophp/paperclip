@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, companies, createDb, factoryGenerationJobs, issueApprovals, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, createDb, factoryGenerationJobs, issueApprovals, issueComments, issues, projectWorkspaces, projects } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -45,6 +45,10 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     }).returning();
     const [project] = await db.insert(projects).values({ companyId: company!.id, name: "Invoice Portal" }).returning();
     return { companyId: company!.id, projectId: project!.id };
+  }
+
+  async function addWorkspace(companyId: string, projectId: string) {
+    await db.insert(projectWorkspaces).values({ companyId, projectId, name: "Invoice Portal code", sourceType: "local_path", cwd: "D:/projects/invoice-portal", isPrimary: true });
   }
 
   async function newAgent(companyId: string, name: string, role: string, status = "idle") {
@@ -134,10 +138,25 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     await expect(generation.answerIdea(companyId, projectId, actor, { answers: {} })).rejects.toMatchObject({ status: 409 });
     await approve(submitted.find((doc) => doc.kind === "srd")!.approvalId!);
 
+    // No workspace, nowhere to write code: the handover waits for one.
+    const noWorkspace = await generation.ideaState(companyId, projectId);
+    expect(noWorkspace).toMatchObject({ stage: "handing_over", workspace: null, jobs: { handover: null } });
+    await expect(generation.restartHandover(companyId, projectId)).rejects.toMatchObject({ status: 422 });
+    await addWorkspace(companyId, projectId);
+    expect((await generation.workspaceReady(companyId, projectId, actor)).workspace).toMatchObject({ cwd: "D:/projects/invoice-portal" });
+
     const building = await generation.ideaState(companyId, projectId);
     expect(building).toMatchObject({ stage: "building", baselineVersion: 1, srd: { status: "approved", approvedVersion: 2 } });
+
+    // Every SRD version stays comparable: newest first, with the change request it answers.
+    const versions = await generation.srdVersions(companyId, projectId);
+    expect(versions.map((item) => [item.version, item.approved, item.current, item.feedback])).toEqual([[2, true, true, "Add refunds"], [1, false, false, null]]);
+    expect(versions[0]!.body).not.toContain("acceptanceCriteria");
+    const { compareFactoryRequirements } = await import("@paperclipai/shared");
+    expect(compareFactoryRequirements(versions[1]!.requirements, versions[0]!.requirements).added.map((item) => item.title)).toEqual(["Refund a payment"]);
     expect(building.jobs.handover).toMatchObject({ kind: "handover", status: "running", agentId: manager.id });
     const [handoverTask] = await db.select().from(issues).where(eq(issues.id, building.jobs.handover!.issueId!));
+    expect(handoverTask!.description).toContain("Folder: `D:/projects/invoice-portal`");
     expect(handoverTask).toMatchObject({ assigneeAgentId: manager.id, projectId });
     expect(handoverTask!.description).toContain("REQ-005");
     expect(handoverTask!.description).toContain(engineer.id);
@@ -257,6 +276,7 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     await finishTask(retried.jobs.questions!.issueId!, { "factory-questions": "```json\n{\"questions\":[]}\n```" });
     const noQuestions = await generation.answerIdea(companyId, projectId, actor, { answers: {} });
     await finishTask(noQuestions.jobs.srd!.issueId!, { srd: srdDoc(["View invoices"]) });
+    await addWorkspace(companyId, projectId);
     const submitted = await generation.submitDocument(companyId, projectId, "srd", actor);
     await approve(submitted.find((doc) => doc.kind === "srd")!.approvalId!);
 
@@ -264,6 +284,10 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     const waiting = await generation.ideaState(companyId, projectId);
     expect(waiting).toMatchObject({ stage: "building", agents: { manager: { role: "cto" } } });
     expect(waiting.jobs.handover).toMatchObject({ status: "running" });
+    // A workspace announced during delivery is posted to the manager's task.
+    await generation.workspaceReady(companyId, projectId, actor);
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, waiting.jobs.handover!.issueId!));
+    expect(notice!.body).toContain("The project workspace is ready");
 
     await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, waiting.jobs.handover!.issueId!));
     const cancelled = await generation.ideaState(companyId, projectId);
