@@ -4,6 +4,7 @@ import {
   answerFactoryIdeaSchema,
   parseFactoryIdeaQuestions,
   parseFactoryIdeaSrd,
+  parseFactoryRetrospective,
   pruneFactoryIdeaAnswers,
   startFactoryIdeaSchema,
 } from "./factory-idea.js";
@@ -85,5 +86,34 @@ describe("idea inputs", () => {
     expect(startFactoryIdeaSchema.safeParse({ idea: "too short" }).success).toBe(false);
     expect(startFactoryIdeaSchema.safeParse({ idea: "An invoice portal where clients pay their invoices online." }).success).toBe(true);
     expect(answerFactoryIdeaSchema.safeParse({ answers: { q1: "x" }, extra: true }).success).toBe(false);
+  });
+});
+
+describe("parseFactoryRetrospective", () => {
+  it("splits lessons from proposals and normalizes them", () => {
+    const draft = parseFactoryRetrospective([
+      "# Retrospective",
+      "Staging broke twice because migrations ran late.",
+      "```json",
+      JSON.stringify({ proposals: [
+        { title: "Run migrations before deploy", skill: "deploy-app", change: "Add a migrate step first.", reason: "Staging broke twice." },
+        { title: "New skill", skill: "", change: "Write a release checklist." },
+        { title: "x" },
+      ] }),
+      "```",
+    ].join("\n"));
+    expect(draft.body).toBe("# Retrospective\nStaging broke twice because migrations ran late.");
+    expect(draft.proposals).toEqual([
+      { title: "Run migrations before deploy", skill: "deploy-app", change: "Add a migrate step first.", reason: "Staging broke twice." },
+      { title: "New skill", skill: null, change: "Write a release checklist.", reason: "" },
+    ]);
+    expect(draft.warnings).toEqual(["Ignored proposal 3: it needs a title and a change."]);
+  });
+
+  it("keeps the lessons when there is no proposals block", () => {
+    expect(parseFactoryRetrospective("All went well.")).toEqual({
+      body: "All went well.", proposals: [], warnings: ["The retrospective has no proposals JSON block."],
+    });
+    expect(parseFactoryRetrospective("").warnings).toEqual([]);
   });
 });

@@ -1,4 +1,7 @@
 import {
+  FACTORY_LEARNING_APPROVAL_MARKER,
+  FACTORY_RETROSPECTIVE_DOCUMENT_KEY,
+  MAX_FACTORY_LEARNING_PROPOSALS,
   FACTORY_TEST_RESULTS_DOCUMENT_KEY,
   FACTORY_TEST_TYPES,
   FACTORY_DOCUMENT_DEFINITIONS,
@@ -553,6 +556,22 @@ export function handoverTaskDescription(input: {
     "",
     "Do not change the approved scope. If the SRD is wrong or incomplete, explain the change needed in a comment and ask the board instead of building something else.",
     "",
+    "## Missing roles",
+    "If the work needs a role nobody below has (for example QA, DevOps, security or design), do not do it yourself and never create agents directly. Request a hire, which the board approves:",
+    "```",
+    `POST /api/companies/${input.companyId}/agent-hires`,
+    JSON.stringify({
+      name: "<role name, such as QA Engineer>",
+      role: "<qa, devops, security, designer or engineer>",
+      title: "<short job title>",
+      capabilities: "<what this agent will do for this project>",
+      reportsTo: "<your agent id>",
+      inheritRuntimeFrom: "caller",
+      sourceIssueIds: ["<this task's id>"],
+    }, null, 1),
+    "```",
+    "Keep the tasks for that role unassigned until the hire is approved; you are woken when the board decides. Ask only for roles the approved scope needs.",
+    "",
     "## The team",
     input.team.length > 0
       ? input.team.map((member) => `- **${member.name}** (${member.role}${member.title ? `, ${member.title}` : ""}): agent id \`${member.id}\``).join("\n")
@@ -563,5 +582,56 @@ export function handoverTaskDescription(input: {
     "",
     `## Approved SRD (v${input.srdVersion})`,
     input.srd,
+  ].join("\n");
+}
+
+export interface RetrospectiveSkill {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+}
+
+export function retrospectiveTaskDescription(input: {
+  companyId: string;
+  projectId: string;
+  projectName: string;
+  deliveryIssue: string;
+  skills: RetrospectiveSkill[];
+}): string {
+  return [
+    `You are the Workflow Automation Manager. Delivery of **${input.projectName}** is done. Turn what this delivery taught the team into better skills, so the next project goes faster and fails less.`,
+    "",
+    "## What to do",
+    `1. Review the delivery task ${input.deliveryIssue} and its subtasks: comments, blockers, reassignments, failed or repeated work, test results, security findings and the production release decision.`,
+    `2. Write an issue document on this task with key \`${FACTORY_RETROSPECTIVE_DOCUMENT_KEY}\`: what went well, what went wrong and why, and the lessons worth keeping. Be concrete and short. End it with one fenced JSON block of proposed skill changes:`,
+    "```json",
+    JSON.stringify({ proposals: [{ title: "Run database migrations before the deploy step", skill: "<existing skill slug, or null for a new skill>", change: "Exactly what to add or change in the skill's instructions.", reason: "What happened in this delivery." }] }, null, 1),
+    "```",
+    `   At most ${MAX_FACTORY_LEARNING_PROPOSALS} proposals. Propose only changes backed by something that happened. Never propose changes to agent permissions, budgets or approval rules. An empty list is fine.`,
+    "3. If there are proposals, ask the board to approve them, then set this task to `in_review` and stop. You are woken when the board decides:",
+    "```",
+    `POST /api/companies/${input.companyId}/approvals`,
+    JSON.stringify({
+      type: "request_board_approval",
+      issueIds: ["<this task's id>"],
+      payload: {
+        title: `Apply lessons learned from ${input.projectName}`,
+        summary: "One line per proposed skill change.",
+        recommendedAction: "Approve to update the skills; reject, or say in the note which proposals to skip.",
+        [FACTORY_LEARNING_APPROVAL_MARKER]: { projectId: input.projectId },
+      },
+    }, null, 1),
+    "```",
+    "4. If approved, apply each approved change through the skill APIs, which keep every version so a person can restore the previous one:",
+    `   - existing skill: read it with \`GET /api/companies/${input.companyId}/skills/<skillId>\`, then write the whole updated SKILL.md with \`PATCH /api/companies/${input.companyId}/skills/<skillId>/files\` and \`{ "path": "SKILL.md", "content": "…", "expectedVersionId": "<currentVersionId>" }\`. If the skill is read-only, fork it first with \`POST /api/companies/${input.companyId}/skills/<skillId>/fork\` and change the fork.`,
+    `   - new skill: \`POST /api/companies/${input.companyId}/skills\` with \`{ "name": "…", "description": "…", "markdown": "…" }\`.`,
+    "   Skip any proposal the decision note excludes. If rejected, change nothing.",
+    "5. Add a comment listing what you changed (skill and new version) and mark this task **done**. With no proposals, mark it done after step 2.",
+    "",
+    "## Company skills",
+    input.skills.length > 0
+      ? input.skills.map((skill) => `- \`${skill.slug}\` — ${skill.name} (id \`${skill.id}\`)${skill.description ? `: ${skill.description.slice(0, 160)}` : ""}`).join("\n")
+      : "_The company has no skills yet; propose new ones._",
   ].join("\n");
 }

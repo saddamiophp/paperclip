@@ -1,0 +1,3 @@
+-- paperclip:migration-compat online_compatible: only widens the allowed values of factory_generation_jobs.kind, a table added by the unreleased Factory feature; the previous release never writes the new kind.
+ALTER TABLE "factory_generation_jobs" DROP CONSTRAINT "factory_generation_jobs_kind_check";--> statement-breakpoint
+ALTER TABLE "factory_generation_jobs" ADD CONSTRAINT "factory_generation_jobs_kind_check" CHECK ("factory_generation_jobs"."kind" in ('intake_spec', 'sdlc_docs', 'test_plan', 'decisions', 'security_review', 'design_brief', 'idea_questions', 'idea_srd', 'handover', 'retrospective'));

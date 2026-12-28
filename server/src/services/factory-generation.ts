@@ -2,6 +2,7 @@ import { and, asc, count, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   agents,
   approvals,
+  companySkills,
   factoryDecisions,
   factoryDecisionLogs,
   factoryGenerationJobs,
@@ -24,8 +25,11 @@ import {
   FACTORY_DOCUMENT_KINDS,
   FACTORY_IDEA_DRAFTER_ROLES,
   FACTORY_IDEA_MANAGER_ROLES,
+  FACTORY_LEARNING_APPROVAL_MARKER,
   FACTORY_RECORD_AGENT_ROLES,
+  FACTORY_RETROSPECTIVE_DOCUMENT_KEY,
   parseFactoryIdeaQuestions,
+  parseFactoryRetrospective,
   parseFactoryIdeaSrd,
   pruneFactoryIdeaAnswers,
   type AnswerFactoryIdeaInput,
@@ -61,7 +65,7 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { documentService } from "./documents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueService } from "./issues.js";
-import { decisionsTaskDescription, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
+import { decisionsTaskDescription, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, retrospectiveTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
 import { applyFactoryRequirementBaseline } from "./factory-projects.js";
 import { factorySupersedableDecisionKeys, replaceFactoryDraftDecisions } from "./factory-decisions.js";
 import { importFactoryDesignBriefDraft } from "./factory-design.js";
@@ -493,6 +497,16 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     }, publications);
   }
 
+  /** The retrospective stays on its task; the job keeps only a summary. */
+  async function importRetrospective(tx: Tx, job: JobRow, publications: ActivityPublication[]) {
+    const document = await documentsSvc.getIssueDocumentByKey(job.issueId!, FACTORY_RETROSPECTIVE_DOCUMENT_KEY);
+    if (!document?.body?.trim()) {
+      return finishJob(tx, job, "failed", { error: `The agent finished without writing the "${FACTORY_RETROSPECTIVE_DOCUMENT_KEY}" document.` }, publications);
+    }
+    const draft = parseFactoryRetrospective(document.body);
+    return finishJob(tx, job, "imported", { warnings: draft.warnings, result: { proposalCount: draft.proposals.length } }, publications);
+  }
+
   /** Imports or closes the project's running jobs whose task has finished. */
   async function reconcileJobs(companyId: string, projectId: string) {
     const running = await db.select({ id: factoryGenerationJobs.id }).from(factoryGenerationJobs).where(and(
@@ -519,6 +533,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         else if (job.kind === "design_brief") await importDesignBrief(tx, job, publications);
         else if (job.kind === "idea_questions") await importIdeaQuestions(tx, job, publications);
         else if (job.kind === "idea_srd") await importIdeaSrd(tx, job, publications);
+        else if (job.kind === "retrospective") await importRetrospective(tx, job, publications);
         // The delivery task is done: the manager reports in its delivery-report document.
         else await finishJob(tx, job, "imported", { result: { delivered: true } }, publications);
       });
@@ -553,6 +568,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       idea_questions: latest("idea_questions"),
       idea_srd: latest("idea_srd"),
       handover: latest("handover"),
+      retrospective: latest("retrospective"),
     };
   }
 
@@ -873,6 +889,73 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     }
   }
 
+  /**
+   * Once delivery is done, the manager writes a retrospective, once per
+   * delivery. A failed or cancelled one is restarted by a person.
+   */
+  async function ensureRetrospective(companyId: string, projectId: string, options: { force?: boolean } = {}) {
+    const project = await requireProject(companyId, projectId);
+    if (project.archivedAt) return null;
+    const { srd } = await readIdeaRecords(companyId, projectId);
+    if (srd?.status !== "approved" || !srd.approvedAt) return null;
+    const jobs = await db.select().from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId),
+      inArray(factoryGenerationJobs.kind, ["handover", "retrospective"]),
+    )).orderBy(desc(factoryGenerationJobs.createdAt));
+    const handover = jobs.find((job) => job.kind === "handover");
+    const retrospective = jobs.find((job) => job.kind === "retrospective");
+    if (!handover?.issueId || handover.status !== "imported" || handover.createdAt < srd.approvedAt || !handover.finishedAt) return null;
+    if (retrospective?.status === "running") return null;
+    if (retrospective && retrospective.createdAt >= handover.finishedAt && !options.force) return null;
+    const manager = await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES);
+    if (!manager) return null;
+    await requireDraftingAgent(companyId, project, manager.id);
+    const [deliveryIssue] = await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, handover.issueId));
+    const skills = await db.select({ id: companySkills.id, slug: companySkills.slug, name: companySkills.name, description: companySkills.description })
+      .from(companySkills).where(eq(companySkills.companyId, companyId)).orderBy(asc(companySkills.name)).limit(100);
+    try {
+      return await dispatch({
+        companyId, projectId, kind: "retrospective", agentId: manager.id,
+        actor: { userId: null },
+        feedback: null,
+        title: `Lessons learned: ${project.name}`,
+        description: retrospectiveTaskDescription({
+          companyId, projectId, projectName: project.name, deliveryIssue: deliveryIssue?.identifier ?? handover.issueId, skills,
+        }),
+      });
+    } catch (error) {
+      const code = (error as { code?: string; cause?: { code?: string } }).code ?? (error as { cause?: { code?: string } }).cause?.code;
+      if ((error instanceof Error && /already being generated/.test(error.message)) || code === "23505") return null;
+      throw error;
+    }
+  }
+
+  /** Board approvals of a type linked to a task, newest first, or carrying a project marker in the payload. */
+  async function linkedApprovals(companyId: string, issueId: string, type: string, marker?: { key: string; projectId: string }) {
+    const linked = db.select({ approvalId: issueApprovals.approvalId }).from(issueApprovals)
+      .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId)));
+    return db.select({
+      id: approvals.id,
+      status: approvals.status,
+      payload: approvals.payload,
+      decisionNote: approvals.decisionNote,
+      createdAt: approvals.createdAt,
+    }).from(approvals).where(and(
+      eq(approvals.companyId, companyId),
+      eq(approvals.type, type),
+      marker
+        ? or(inArray(approvals.id, linked), sql`${approvals.payload}->${marker.key}->>'projectId' = ${marker.projectId}`)
+        : inArray(approvals.id, linked),
+    )).orderBy(desc(approvals.createdAt));
+  }
+
+  function approvalView(row: Awaited<ReturnType<typeof linkedApprovals>>[number] | undefined) {
+    if (!row) return null;
+    const payload = (row.payload ?? {}) as Record<string, unknown>;
+    const text = (key: string) => (typeof payload[key] === "string" ? (payload[key] as string) : null);
+    return { id: row.id, status: row.status, title: text("title"), summary: text("summary"), decisionNote: row.decisionNote, createdAt: row.createdAt };
+  }
+
   function ideaStage(input: {
     intake: typeof factoryProjectIntakes.$inferSelect | null;
     srd: DocumentRow | null;
@@ -899,6 +982,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     await reconcileDocuments(companyId, projectId);
     await ensureHandover(companyId, projectId);
     await ensureIdeaRecords(companyId, projectId);
+    await ensureRetrospective(companyId, projectId);
     const jobs = await latestJobs(companyId, projectId);
     const { intake, srd } = await readIdeaRecords(companyId, projectId);
     const { spec } = await readSpecState(companyId, projectId);
@@ -924,27 +1008,36 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         total: Object.values(tasks).reduce((sum, value) => sum + value, 0),
       };
     }
-    // The manager asks for a production release as a board approval linked to its delivery task.
-    let releaseApproval: { id: string; status: string; title: string | null; summary: string | null; decisionNote: string | null; createdAt: Date } | null = null;
+    // The manager asks for a production release, and for missing roles, as approvals linked to its delivery task.
+    let releaseApproval: ReturnType<typeof approvalView> = null;
+    let hireRequests: Array<{ id: string; status: string; name: string | null; role: string | null; decisionNote: string | null; createdAt: Date }> = [];
     if (jobs.handover?.issueId) {
-      const linked = db.select({ approvalId: issueApprovals.approvalId }).from(issueApprovals)
-        .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, jobs.handover.issueId)));
-      const [row] = await db.select({
-        id: approvals.id,
-        status: approvals.status,
-        title: sql<string | null>`${approvals.payload}->>'title'`,
-        summary: sql<string | null>`${approvals.payload}->>'summary'`,
-        decisionNote: approvals.decisionNote,
-        createdAt: approvals.createdAt,
-      }).from(approvals).where(and(
-        eq(approvals.companyId, companyId),
-        eq(approvals.type, "request_board_approval"),
-        or(
-          inArray(approvals.id, linked),
-          sql`${approvals.payload}->'factoryProductionRelease'->>'projectId' = ${projectId}`,
-        ),
-      )).orderBy(desc(approvals.createdAt)).limit(1);
-      releaseApproval = row ?? null;
+      const [release] = await linkedApprovals(companyId, jobs.handover.issueId, "request_board_approval", { key: "factoryProductionRelease", projectId });
+      releaseApproval = approvalView(release);
+      hireRequests = (await linkedApprovals(companyId, jobs.handover.issueId, "hire_agent")).map((row) => {
+        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        return {
+          id: row.id,
+          status: row.status,
+          name: typeof payload.name === "string" ? payload.name : null,
+          role: typeof payload.role === "string" ? payload.role : null,
+          decisionNote: row.decisionNote,
+          createdAt: row.createdAt,
+        };
+      });
+    }
+    // Lessons learned: the retrospective is read live from its task, so the board sees the proposals while it decides.
+    let learning: {
+      body: string;
+      proposals: ReturnType<typeof parseFactoryRetrospective>["proposals"];
+      warnings: string[];
+      approval: ReturnType<typeof approvalView>;
+    } | null = null;
+    if (jobs.retrospective?.issueId) {
+      const document = await documentsSvc.getIssueDocumentByKey(jobs.retrospective.issueId, FACTORY_RETROSPECTIVE_DOCUMENT_KEY);
+      const draft = parseFactoryRetrospective(document?.body ?? "");
+      const [decision] = await linkedApprovals(companyId, jobs.retrospective.issueId, "request_board_approval", { key: FACTORY_LEARNING_APPROVAL_MARKER, projectId });
+      learning = { body: draft.body, proposals: draft.proposals, warnings: draft.warnings, approval: approvalView(decision) };
     }
     let approval: { id: string; status: string } | null = null;
     if (srd?.approvalId) {
@@ -969,13 +1062,15 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       },
       requirements,
       baselineVersion: spec?.baselineVersion ?? 0,
-      jobs: { questions: jobs.idea_questions, srd: jobs.idea_srd, handover: jobs.handover },
+      jobs: { questions: jobs.idea_questions, srd: jobs.idea_srd, handover: jobs.handover, retrospective: jobs.retrospective },
       agents: {
         drafter: drafter ? { id: drafter.id, name: drafter.name, role: drafter.role } : null,
         manager: manager ? { id: manager.id, name: manager.name, role: manager.role } : null,
       },
       delivery,
       releaseApproval,
+      hireRequests,
+      learning,
     };
   }
 
@@ -1070,6 +1165,19 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       }
       const job = await ensureHandover(companyId, projectId, { force: true });
       if (!job) throw conflict("A delivery task is already running for this project.");
+      return ideaState(companyId, projectId);
+    },
+
+    /** Asks the manager for the retrospective again, after a failed or cancelled one. */
+    async restartRetrospective(companyId: string, projectId: string) {
+      await reconcileJobs(companyId, projectId);
+      const jobs = await latestJobs(companyId, projectId);
+      if (jobs.handover?.status !== "imported") throw conflict("Lessons learned start once delivery is done.");
+      if (!(await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES))) {
+        throw unprocessable("Add an agent with the PM role to act as the Workflow Automation Manager.", { code: "no_manager_agent" });
+      }
+      const job = await ensureRetrospective(companyId, projectId, { force: true });
+      if (!job) throw conflict("The retrospective is already running for this project.");
       return ideaState(companyId, projectId);
     },
 

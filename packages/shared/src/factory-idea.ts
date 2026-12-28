@@ -156,3 +156,66 @@ export function parseFactoryIdeaSrd(markdown: string): FactoryIdeaSrdDraft {
   warnings.push("The SRD has no readable requirements JSON block, so no requirements were imported.");
   return { body: markdown.trim(), requirements: [], warnings };
 }
+
+/**
+ * Lessons learned. Once delivery is done, the manager writes a retrospective
+ * with proposed changes to the company's skills. The board approves them as
+ * one request_board_approval carrying this marker, and the manager applies the
+ * approved changes through Paperclip's skill APIs, which keep version history
+ * and restore (Skill Studio) as the rollback path.
+ */
+export const FACTORY_RETROSPECTIVE_DOCUMENT_KEY = "factory-retrospective";
+export const FACTORY_LEARNING_APPROVAL_MARKER = "factoryLearning";
+export const MAX_FACTORY_LEARNING_PROPOSALS = 10;
+
+export interface FactoryLearningProposal {
+  title: string;
+  /** Slug of the existing company skill to change, or null for a new skill. */
+  skill: string | null;
+  /** What to add or change in the skill, in plain words. */
+  change: string;
+  /** What happened in this delivery that makes the change worthwhile. */
+  reason: string;
+}
+
+export interface FactoryRetrospectiveDraft {
+  /** The retrospective markdown without its trailing proposals JSON block. */
+  body: string;
+  proposals: FactoryLearningProposal[];
+  warnings: string[];
+}
+
+const learningProposalSchema = z.object({
+  title: z.string().trim().min(3).transform((value) => value.slice(0, 200)),
+  skill: z.string().nullable().optional().transform((value) => (value?.trim() ? value.trim().slice(0, 200) : null)),
+  change: z.string().trim().min(3).transform((value) => value.slice(0, 4_000)),
+  reason: z.string().optional().default("").transform((value) => value.trim().slice(0, 1_000)),
+});
+
+/** Splits the retrospective into the readable lessons and the proposed skill changes. */
+export function parseFactoryRetrospective(markdown: string): FactoryRetrospectiveDraft {
+  const warnings: string[] = [];
+  for (const match of [...markdown.matchAll(FACTORY_FENCED_BLOCK)].reverse()) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(match[1]!.trim());
+    } catch {
+      continue;
+    }
+    const list = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? (raw as { proposals?: unknown }).proposals : undefined;
+    if (!Array.isArray(list)) continue;
+    const proposals: FactoryLearningProposal[] = [];
+    for (const [index, item] of list.entries()) {
+      if (proposals.length >= MAX_FACTORY_LEARNING_PROPOSALS) {
+        warnings.push(`Kept the first ${MAX_FACTORY_LEARNING_PROPOSALS} proposals.`);
+        break;
+      }
+      const parsed = learningProposalSchema.safeParse(item);
+      if (parsed.success) proposals.push(parsed.data);
+      else warnings.push(`Ignored proposal ${index + 1}: it needs a title and a change.`);
+    }
+    const body = markdown.slice(0, match.index) + markdown.slice(match.index! + match[0].length);
+    return { body: body.trim(), proposals, warnings };
+  }
+  return { body: markdown.trim(), proposals: [], warnings: markdown.trim() ? ["The retrospective has no proposals JSON block."] : [] };
+}

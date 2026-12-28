@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   approvals,
+  issueApprovals,
   factoryGenerationJobs,
   factoryProjectDocuments,
   factoryProjectIntakes,
@@ -437,6 +438,18 @@ export function factoryProjectService(db: Db) {
       // Production releases the Workflow Automation Manager is waiting on.
       const releaseRequests = await db.select({ projectId: sql<string>`${approvals.payload}->'factoryProductionRelease'->>'projectId'` }).from(approvals)
         .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), sql`${approvals.payload} ? 'factoryProductionRelease'`));
+      // Lessons learned waiting for the board, and hires the manager asked for from its delivery task.
+      const learningRequests = await db.select({ projectId: sql<string>`${approvals.payload}->'factoryLearning'->>'projectId'` }).from(approvals)
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), sql`${approvals.payload} ? 'factoryLearning'`));
+      const hireRequests = await db.select({
+        id: approvals.id,
+        projectId: factoryGenerationJobs.projectId,
+        name: sql<string | null>`${approvals.payload}->>'name'`,
+        createdAt: approvals.createdAt,
+      }).from(approvals)
+        .innerJoin(issueApprovals, eq(issueApprovals.approvalId, approvals.id))
+        .innerJoin(factoryGenerationJobs, and(eq(factoryGenerationJobs.issueId, issueApprovals.issueId), eq(factoryGenerationJobs.kind, "handover")))
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), eq(approvals.type, "hire_agent")));
       const testSummaries = await testing.summaries(companyId, projectRows.map((project) => project.id));
       const decisionSummaries = await decisionLogs.summaries(companyId, projectRows.map((project) => project.id));
       const securitySummaries = await security.summaries(companyId, projectRows.map((project) => project.id));
@@ -456,6 +469,8 @@ export function factoryProjectService(db: Db) {
             questionCount: intake?.questions ? intake.questions.length : null,
             handover: handovers.find((row) => row.projectId === project.id)?.status ?? null,
             releasePending: releaseRequests.some((row) => row.projectId === project.id),
+            learningPending: learningRequests.some((row) => row.projectId === project.id),
+            hiresPending: new Set(hireRequests.filter((row) => row.projectId === project.id).map((row) => row.id)).size,
           },
           spec: {
             status: spec?.status ?? "draft",
@@ -492,18 +507,25 @@ export function factoryProjectService(db: Db) {
       const pendingApprovals = await db.select({
         id: approvals.id,
         title: sql<string | null>`${approvals.payload}->>'title'`,
-        kind: sql<string>`case when ${approvals.payload} ? 'factorySpec' then 'specification' when ${approvals.payload} ? 'factoryDocument' then 'document' when ${approvals.payload} ? 'factoryTestPlan' then 'test_plan' when ${approvals.payload} ? 'factoryDecisions' then 'decisions' when ${approvals.payload} ? 'factorySecurityRisk' then 'security_risk' when ${approvals.payload} ? 'factoryDesign' then 'design' when ${approvals.payload} ? 'factoryRelease' then 'release' when ${approvals.payload} ? 'factoryProductionRelease' then 'production_release' else 'workflow' end`,
+        kind: sql<string>`case when ${approvals.payload} ? 'factorySpec' then 'specification' when ${approvals.payload} ? 'factoryDocument' then 'document' when ${approvals.payload} ? 'factoryTestPlan' then 'test_plan' when ${approvals.payload} ? 'factoryDecisions' then 'decisions' when ${approvals.payload} ? 'factorySecurityRisk' then 'security_risk' when ${approvals.payload} ? 'factoryDesign' then 'design' when ${approvals.payload} ? 'factoryRelease' then 'release' when ${approvals.payload} ? 'factoryProductionRelease' then 'production_release' when ${approvals.payload} ? 'factoryLearning' then 'lessons' else 'workflow' end`,
         createdAt: approvals.createdAt,
       }).from(approvals)
         .where(and(
           eq(approvals.companyId, companyId),
           eq(approvals.status, "pending"),
-          sql`(${approvals.payload} ? 'factorySpec' or ${approvals.payload} ? 'factoryDocument' or ${approvals.payload} ? 'factoryTestPlan' or ${approvals.payload} ? 'factoryDecisions' or ${approvals.payload} ? 'factorySecurityRisk' or ${approvals.payload} ? 'factoryDesign' or ${approvals.payload} ? 'factoryRelease' or ${approvals.payload} ? 'factoryProductionRelease' or ${approvals.payload} ? 'factoryWorkflow')`,
+          sql`(${approvals.payload} ? 'factorySpec' or ${approvals.payload} ? 'factoryDocument' or ${approvals.payload} ? 'factoryTestPlan' or ${approvals.payload} ? 'factoryDecisions' or ${approvals.payload} ? 'factorySecurityRisk' or ${approvals.payload} ? 'factoryDesign' or ${approvals.payload} ? 'factoryRelease' or ${approvals.payload} ? 'factoryProductionRelease' or ${approvals.payload} ? 'factoryLearning' or ${approvals.payload} ? 'factoryWorkflow')`,
         ))
         .orderBy(desc(approvals.createdAt))
         .limit(20);
 
-      return { projects: projectSummaries, liveRuns, pendingApprovals };
+      const hireApprovals = [...new Map(hireRequests.map((row) => [row.id, row])).values()].map((row) => ({
+        id: row.id, title: row.name ? `Hire ${row.name}` : "Hire an agent", kind: "hire", createdAt: row.createdAt,
+      }));
+      const allPending = [...pendingApprovals, ...hireApprovals]
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, 20);
+
+      return { projects: projectSummaries, liveRuns, pendingApprovals: allPending };
     },
   };
 }

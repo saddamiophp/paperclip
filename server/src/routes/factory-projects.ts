@@ -167,6 +167,11 @@ export function factoryProjectRoutes(db: Db) {
     res.status(202).json(await generation.restartHandover(companyId, projectId));
   });
 
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/retrospective", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.restartRetrospective(companyId, projectId));
+  });
+
   router.get("/companies/:companyId/projects/:projectId/factory/generation", async (req, res) => {
     const { companyId, projectId } = await readableProject(req);
     res.json(await generation.latestJobs(companyId, projectId));

@@ -37,6 +37,7 @@ import type {
   AnswerFactoryIdeaInput,
   FactoryIdeaAnswers,
   FactoryIdeaQuestion,
+  FactoryLearningProposal,
   FactoryIdeaStage,
   ReviseFactoryIdeaSrdInput,
   StartFactoryIdeaInput,
@@ -108,7 +109,7 @@ export interface FactoryCommandCenterProject {
   updatedAt: string;
   intake: { status: FactoryIntakeStatus | "not_started"; progress: { answered: number; required: number } };
   /** Idea path: whether the idea is described, how many questions were asked (null before), and the latest handover's status. */
-  idea: { described: boolean; questionCount: number | null; handover: FactoryGenerationStatus | null; releasePending: boolean };
+  idea: { described: boolean; questionCount: number | null; handover: FactoryGenerationStatus | null; releasePending: boolean; learningPending: boolean; hiresPending: number };
   spec: { status: FactorySpecStatus; baselineVersion: number; approvalId: string | null; requirementCount: number; approvedCount: number };
   documents: Record<FactoryDocumentKind, { status: FactoryDocumentStatus; approvedVersion: number; hasDraft: boolean }>;
   generating: FactoryGenerationKind[];
@@ -348,14 +349,27 @@ export interface FactoryIdeaState {
   };
   requirements: Array<{ key: string; title: string; priority: FactoryRequirementPriority; kind: FactoryRequirementKind }>;
   baselineVersion: number;
-  jobs: { questions: FactoryGenerationJob | null; srd: FactoryGenerationJob | null; handover: FactoryGenerationJob | null };
+  jobs: { questions: FactoryGenerationJob | null; srd: FactoryGenerationJob | null; handover: FactoryGenerationJob | null; retrospective: FactoryGenerationJob | null };
   agents: {
     drafter: { id: string; name: string; role: string } | null;
     manager: { id: string; name: string; role: string } | null;
   };
   delivery: { issueId: string; identifier: string | null; status: string | null; tasks: Record<string, number>; total: number } | null;
   /** The latest board approval the manager linked to its delivery task, such as the production release. */
-  releaseApproval: { id: string; status: string; title: string | null; summary: string | null; decisionNote: string | null; createdAt: string } | null;
+  releaseApproval: FactoryIdeaApproval | null;
+  /** Hires the manager asked for from its delivery task (Paperclip hire approvals). */
+  hireRequests: Array<{ id: string; status: string; name: string | null; role: string | null; decisionNote: string | null; createdAt: string }>;
+  /** The manager's retrospective after delivery, with the skill changes it proposes. */
+  learning: { body: string; proposals: FactoryLearningProposal[]; warnings: string[]; approval: FactoryIdeaApproval | null } | null;
+}
+
+export interface FactoryIdeaApproval {
+  id: string;
+  status: string;
+  title: string | null;
+  summary: string | null;
+  decisionNote: string | null;
+  createdAt: string;
 }
 
 export interface FactoryProjectDocument {
@@ -395,7 +409,7 @@ export interface FactoryWorkflowTemplateOption {
 export interface FactoryCommandCenter {
   projects: FactoryCommandCenterProject[];
   liveRuns: Array<{ id: string; workflowId: string; projectId: string | null; workflowName: string; status: string; startedAt: string }>;
-  pendingApprovals: Array<{ id: string; title: string | null; kind: "specification" | "document" | "test_plan" | "decisions" | "security_risk" | "design" | "release" | "production_release" | "workflow"; createdAt: string }>;
+  pendingApprovals: Array<{ id: string; title: string | null; kind: "specification" | "document" | "test_plan" | "decisions" | "security_risk" | "design" | "release" | "production_release" | "lessons" | "hire" | "workflow"; createdAt: string }>;
 }
 
 const base = (companyId: string, projectId: string) => `/companies/${companyId}/projects/${projectId}/factory`;
@@ -429,6 +443,8 @@ export const factoryProjectsApi = {
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/srd/revise`, input),
   restartHandover: (companyId: string, projectId: string) =>
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/handover`, {}),
+  restartRetrospective: (companyId: string, projectId: string) =>
+    api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/retrospective`, {}),
   generation: (companyId: string, projectId: string) =>
     api.get<FactoryGenerationJobs>(`${base(companyId, projectId)}/generation`),
   generateIntakeSpec: (companyId: string, projectId: string, input: StartFactoryIntakeSpecGenerationInput) =>

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, CircleAlert, CircleCheck, CircleX, ExternalLink, Loader2, Rocket, Sparkles } from "lucide-react";
+import { Check, CircleAlert, CircleCheck, CircleX, ExternalLink, GraduationCap, Loader2, Rocket, Sparkles, UserPlus, Wallet } from "lucide-react";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { FactoryIdeaStage, FactoryReleaseReadiness } from "@paperclipai/shared";
 import { approvalsApi } from "../../api/approvals";
+import { budgetsApi } from "../../api/budgets";
+import { costsApi } from "../../api/costs";
 import { factoryProjectsApi, type FactoryGenerationJob, type FactoryIdeaState } from "../../api/factory-projects";
-import { cn } from "../../lib/utils";
+import { cn, formatCents, projectUrl } from "../../lib/utils";
 import { MarkdownBody } from "../MarkdownBody";
 
 const POLL_MS = 5_000;
@@ -345,12 +347,142 @@ function ReleaseDecision({ companyId, projectId, approval, busy, onDecide }: {
   );
 }
 
-function Delivery({ companyId, projectId, state, busy, onRestart, onDecide }: {
+/** The project's spend from Paperclip's cost ledger, against its project budget if one is set. */
+function ProjectSpend({ companyId, projectId, projectName }: { companyId: string; projectId: string; projectName: string }) {
+  const [spend, setSpend] = useState<{ costCents: number; budget: { amount: number; observedAmount: number; status: string } | null } | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([costsApi.byProject(companyId), budgetsApi.overview(companyId)])
+      .then(([costs, overview]) => {
+        if (cancelled) return;
+        const row = costs.find((item) => item.projectId === projectId);
+        const policy = overview.policies.find((item) => item.scopeType === "project" && item.scopeId === projectId && item.isActive);
+        setSpend({
+          costCents: row?.costCents ?? 0,
+          budget: policy ? { amount: policy.amount, observedAmount: policy.observedAmount, status: policy.status } : null,
+        });
+      })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [companyId, projectId]);
+  const budgetHref = `${projectUrl({ id: projectId, name: projectName })}/budget`;
+  if (failed) return <p className="text-xs text-destructive" role="alert">The project's spend could not be loaded.</p>;
+  if (!spend) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+      <Wallet className="h-3.5 w-3.5" />
+      <span>Agent spend on this project: {formatCents(spend.costCents)}</span>
+      {spend.budget ? (
+        <span className={cn(spend.budget.status === "hard_stop" && "text-destructive", spend.budget.status === "warning" && "text-(--status-task-blocked)")}>
+          · this month {formatCents(spend.budget.observedAmount)} of {formatCents(spend.budget.amount)} budget
+        </span>
+      ) : <span>· no project budget</span>}
+      <Link to={budgetHref} className="text-primary hover:underline">{spend.budget ? "Change budget" : "Set a budget"}</Link>
+    </div>
+  );
+}
+
+/** Roles the manager asked to hire: Paperclip hire approvals linked to its delivery task. */
+function HireRequests({ requests, busy, onDecide }: {
+  requests: FactoryIdeaState["hireRequests"];
+  busy: boolean;
+  onDecide: (approvalId: string, decision: "approve" | "reject", note: string) => void;
+}) {
+  if (requests.length === 0) return null;
+  return (
+    <div className="space-y-2 rounded-xl border border-border px-4 py-3">
+      <div>
+        <span className="flex items-center gap-1.5 text-sm font-medium"><UserPlus className="h-4 w-4" />Team requests</span>
+        <p className="text-xs text-muted-foreground">The manager needs these roles for this project. An approved hire joins the team with the manager's runtime.</p>
+      </div>
+      <ul className="space-y-1.5">
+        {requests.map((request) => (
+          <li key={request.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span>{request.name ?? "New agent"}{request.role ? <span className="text-muted-foreground"> · {request.role}</span> : null}</span>
+            {request.status === "pending" ? (
+              <span className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide(request.id, "reject", "Not needed for this project.")}>Decline</Button>
+                <Button size="sm" disabled={busy} onClick={() => onDecide(request.id, "approve", "")}>Approve hire</Button>
+              </span>
+            ) : <span className="text-xs text-muted-foreground">{request.status.replace("_", " ")}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** After delivery: the manager's retrospective and the skill changes it proposes. */
+function Lessons({ state, busy, onRestart, onDecide }: {
+  state: FactoryIdeaState;
+  busy: boolean;
+  onRestart: () => void;
+  onDecide: (approvalId: string, decision: "approve" | "reject", note: string) => void;
+}) {
+  const [note, setNote] = useState("");
+  const job = state.jobs.retrospective;
+  const learning = state.learning;
+  if (state.stage !== "delivered") return null;
+  const approval = learning?.approval ?? null;
+  const pending = approval?.status === "pending";
+  const failed = job?.status === "failed" || job?.status === "cancelled";
+  return (
+    <div className={cn("space-y-2 rounded-xl border px-4 py-3", pending ? "border-primary bg-primary/5" : "border-border")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-sm font-medium"><GraduationCap className="h-4 w-4" />Lessons learned</span>
+        <TaskLink job={job}>Open the task</TaskLink>
+      </div>
+      {!job && !state.agents.manager ? <MissingAgent role="PM" purpose="write the retrospective" /> : null}
+      {!job && state.agents.manager ? <Working text="Starting the retrospective…" job={null} /> : null}
+      {job?.status === "running" && !learning?.body ? <Working text={`${job.agentName ?? "The manager"} is reviewing the delivery…`} job={job} /> : null}
+      <FailedJob job={failed ? job : null} what="retrospective" />
+      {failed ? <div className="flex justify-end"><Button size="sm" onClick={onRestart} disabled={busy || !state.agents.manager}>Ask again</Button></div> : null}
+      {learning?.body ? (
+        <details className="text-sm">
+          <summary className="cursor-pointer text-xs text-muted-foreground">Read the retrospective</summary>
+          <div className="mt-2"><MarkdownBody>{learning.body}</MarkdownBody></div>
+        </details>
+      ) : null}
+      {learning && learning.proposals.length > 0 ? (
+        <ol className="list-decimal space-y-1.5 pl-5 text-sm">
+          {learning.proposals.map((proposal, index) => (
+            <li key={index}>
+              <span className="font-medium">{proposal.title}</span>
+              <span className="text-muted-foreground"> · {proposal.skill ? `skill ${proposal.skill}` : "new skill"}</span>
+              <p className="text-xs">{proposal.change}</p>
+              {proposal.reason ? <p className="text-xs text-muted-foreground">Why: {proposal.reason}</p> : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {job?.status === "imported" && learning && learning.proposals.length === 0 ? <p className="text-xs text-muted-foreground">No skill changes proposed.</p> : null}
+      {approval && pending ? (
+        <>
+          <Textarea value={note} onChange={(event) => setNote(event.target.value)} rows={2} placeholder="Optional: which proposals to skip (required to reject)" aria-label="Decision note" />
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" onClick={() => onDecide(approval.id, "reject", note.trim())} disabled={busy || note.trim().length < 3}>Reject</Button>
+            <Button onClick={() => onDecide(approval.id, "approve", note.trim())} disabled={busy}><Check className="mr-1.5 h-4 w-4" />Approve changes</Button>
+          </div>
+        </>
+      ) : null}
+      {approval?.status === "approved" ? (
+        <p className="text-xs text-muted-foreground">
+          Approved. {job?.status === "imported" ? "The manager applied the changes" : "The manager is applying the changes"}; every skill keeps its earlier versions, so you can restore one in Skills.
+        </p>
+      ) : null}
+      {approval && !pending && approval.status !== "approved" ? <p className="text-xs text-muted-foreground">{approval.status.replace("_", " ")}{approval.decisionNote ? `: ${approval.decisionNote}` : ""}</p> : null}
+    </div>
+  );
+}
+
+function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLessons, onDecide }: {
   companyId: string;
   projectId: string;
   state: FactoryIdeaState;
   busy: boolean;
   onRestart: () => void;
+  onRestartLessons: () => void;
   onDecide: (approvalId: string, decision: "approve" | "reject", note: string) => void;
 }) {
   const handover = state.jobs.handover;
@@ -367,6 +499,7 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onDecide }: {
         <p className="text-xs text-muted-foreground">
           SRD v{state.srd.approvedVersion} is approved with {state.baselineVersion > 0 ? `requirement baseline v${state.baselineVersion}` : "no requirement baseline"}.
         </p>
+        <ProjectSpend companyId={companyId} projectId={projectId} projectName={state.project.name} />
       </div>
       {state.stage === "handing_over" && !state.agents.manager ? <MissingAgent role="PM" purpose="act as the Workflow Automation Manager" /> : null}
       {state.stage === "handing_over" && state.agents.manager && !restartable ? <Working text={`Handing over to ${state.agents.manager.name}…`} job={handover} /> : null}
@@ -381,6 +514,8 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onDecide }: {
           onDecide={(decision, note) => onDecide(state.releaseApproval!.id, decision, note)}
         />
       ) : null}
+      <HireRequests requests={state.hireRequests} busy={busy} onDecide={onDecide} />
+      <Lessons state={state} busy={busy} onRestart={onRestartLessons} onDecide={onDecide} />
       {state.delivery ? (
         <div className="rounded-xl border border-border px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -439,7 +574,8 @@ export function FactoryIdeaFlow({ companyId, projectId, onProjectName }: { compa
     if (name) onProjectName?.(name);
   }, [name, onProjectName]);
 
-  const live = state ? LIVE_STAGES.has(state.stage) : false;
+  // After delivery the page still follows the retrospective while it runs.
+  const live = state ? LIVE_STAGES.has(state.stage) || (state.stage === "delivered" && (!state.jobs.retrospective || state.jobs.retrospective.status === "running")) : false;
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => void load(), POLL_MS);
@@ -511,6 +647,7 @@ export function FactoryIdeaFlow({ companyId, projectId, onProjectName }: { compa
             state={state}
             busy={busy}
             onRestart={() => run(() => factoryProjectsApi.restartHandover(companyId, projectId))}
+            onRestartLessons={() => run(() => factoryProjectsApi.restartRetrospective(companyId, projectId))}
             onDecide={(approvalId, decision, note) => run(async () => {
               if (decision === "approve") await approvalsApi.approve(approvalId, note || undefined);
               else await approvalsApi.reject(approvalId, note);

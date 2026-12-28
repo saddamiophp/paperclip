@@ -179,6 +179,20 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     await approve(release!.id);
     expect((await generation.ideaState(companyId, projectId)).releaseApproval).toMatchObject({ status: "approved" });
 
+    // Missing roles go through Paperclip's hire approvals, linked to the delivery task.
+    expect(handoverTask!.description).toContain(`/api/companies/${companyId}/agent-hires`);
+    const [hire] = await db.insert(approvals).values({
+      companyId, type: "hire_agent", status: "pending", requestedByAgentId: manager.id,
+      payload: { name: "DevOps Engineer", role: "devops" },
+    }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: handoverTask!.id, approvalId: hire!.id, linkedByAgentId: manager.id });
+    expect((await generation.ideaState(companyId, projectId)).hireRequests).toEqual([
+      expect.objectContaining({ id: hire!.id, status: "pending", name: "DevOps Engineer", role: "devops" }),
+    ]);
+    const withHire = await projectsSvc.commandCenter(companyId);
+    expect(withHire.projects[0]!.idea).toMatchObject({ hiresPending: 1 });
+    expect(withHire.pendingApprovals).toEqual(expect.arrayContaining([expect.objectContaining({ id: hire!.id, kind: "hire", title: "Hire DevOps Engineer" })]));
+
     // Delivery progress counts the manager's subtasks.
     await db.insert(issues).values([
       { companyId, projectId, title: "Build API", status: "done", parentId: handoverTask!.id, assigneeAgentId: engineer.id },
@@ -187,7 +201,43 @@ describeEmbeddedPostgres("factory idea to delivery", () => {
     expect((await generation.ideaState(companyId, projectId)).delivery).toMatchObject({ total: 2, tasks: { done: 1, in_progress: 1 } });
 
     await finishTask(handoverTask!.id, { "delivery-report": "Deployed." });
-    expect((await generation.ideaState(companyId, projectId)).stage).toBe("delivered");
+    const delivered = await generation.ideaState(companyId, projectId);
+    expect(delivered.stage).toBe("delivered");
+
+    // Lessons learned: the manager gets a retrospective task once per delivery.
+    expect(delivered.jobs.retrospective).toMatchObject({ status: "running", agentId: manager.id });
+    expect(delivered.learning).toMatchObject({ body: "", proposals: [], approval: null });
+    const [retroTask] = await db.select().from(issues).where(eq(issues.id, delivered.jobs.retrospective!.issueId!));
+    expect(retroTask).toMatchObject({ assigneeAgentId: manager.id, projectId, title: "Lessons learned: Invoice Portal" });
+    expect(retroTask!.description).toContain("factoryLearning");
+    expect(retroTask!.description).toContain("/skills/<skillId>/files");
+    await generation.ideaState(companyId, projectId);
+    expect(await db.select().from(factoryGenerationJobs).where(and(eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "retrospective")))).toHaveLength(1);
+
+    // The proposals are visible while the board decides.
+    await documents.upsertIssueDocument({
+      issueId: retroTask!.id, key: "factory-retrospective", format: "markdown",
+      body: ["Deploys were slow.", "```json", JSON.stringify({ proposals: [{ title: "Cache builds", skill: "deploy-app", change: "Reuse the build cache.", reason: "Deploys took 20 minutes." }] }), "```"].join("\n"),
+    });
+    const [lessons] = await db.insert(approvals).values({
+      companyId, type: "request_board_approval", status: "pending", requestedByAgentId: manager.id,
+      payload: { title: "Apply lessons learned from Invoice Portal", factoryLearning: { projectId } },
+    }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: retroTask!.id, approvalId: lessons!.id, linkedByAgentId: manager.id });
+    const reviewing = await generation.ideaState(companyId, projectId);
+    expect(reviewing.learning).toMatchObject({
+      body: "Deploys were slow.",
+      proposals: [{ title: "Cache builds", skill: "deploy-app", change: "Reuse the build cache.", reason: "Deploys took 20 minutes." }],
+      approval: { id: lessons!.id, status: "pending" },
+    });
+    // The production release stays the delivery decision; the lessons approval is not mistaken for it.
+    expect(reviewing.releaseApproval).toMatchObject({ id: release!.id });
+    const withLessons = await projectsSvc.commandCenter(companyId);
+    expect(withLessons.projects[0]!.idea).toMatchObject({ learningPending: true });
+    expect(withLessons.pendingApprovals).toEqual(expect.arrayContaining([expect.objectContaining({ id: lessons!.id, kind: "lessons" })]));
+    await approve(lessons!.id);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, retroTask!.id));
+    expect((await generation.ideaState(companyId, projectId)).jobs.retrospective).toMatchObject({ status: "imported", result: { proposalCount: 1 } });
 
     const actions = (await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(eq(activityLog.companyId, companyId)));
     expect(actions.map((row) => row.action)).toEqual(expect.arrayContaining(["factory_generation.started", "factory_document.approved", "factory_spec.approved"]));

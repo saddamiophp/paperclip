@@ -36,10 +36,13 @@ function nextStep(project: FactoryCommandCenterProject): { label: string; tab: P
     return project.idea.questionCount === null ? { label: "Ask the questions again", tab: "idea" } : { label: "Answer the questions", tab: "idea" };
   }
   if (project.idea.releasePending) return { label: "Approve the production release", tab: "idea" };
+  if (project.idea.hiresPending > 0) return { label: `Approve ${project.idea.hiresPending} team request${project.idea.hiresPending === 1 ? "" : "s"}`, tab: "idea" };
   if (drafting("handover")) return { label: "Agents are delivering", tab: "idea" };
   if (project.idea.handover === null) return { label: "Handing over to the manager", tab: "idea" };
   if (project.idea.handover !== "imported") return { label: "Hand over again", tab: "idea" };
   // Delivered. The records are optional, so only problems and pending decisions ask for attention.
+  if (project.idea.learningPending) return { label: "Approve lessons learned", tab: "idea" };
+  if (drafting("retrospective")) return { label: "Manager is writing lessons learned", tab: "idea" };
   if (project.design?.status === "in_review") return { label: "Design waiting for approval", tab: "design" };
   if (project.decisions?.status === "in_review") return { label: "Decisions waiting for approval", tab: "decisions" };
   if (project.tests?.status === "in_review") return { label: "Test plan waiting for approval", tab: "tests" };
@@ -259,7 +262,7 @@ export function FactoryCommandCenter() {
                 {overview!.pendingApprovals.map((approval) => (
                   <li key={approval.id} className="px-4 py-3">
                     <Link to={`/approvals/${approval.id}`} className="block text-sm font-medium hover:underline">{approval.title ?? "Approval"}</Link>
-                    <p className="mt-0.5 text-xs text-muted-foreground">{approval.kind === "specification" ? "Intake and specification sign-off" : approval.kind === "document" ? "SRD / SLD sign-off" : approval.kind === "test_plan" ? "Test plan sign-off" : approval.kind === "decisions" ? "Architecture decisions sign-off" : approval.kind === "security_risk" ? "Security risk acceptance" : approval.kind === "design" ? "Design brief and artifacts sign-off" : approval.kind === "release" ? "Release sign-off" : approval.kind === "production_release" ? "Production release" : "Workflow approval step"} · {new Date(approval.createdAt).toLocaleString()}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">{approval.kind === "specification" ? "Intake and specification sign-off" : approval.kind === "document" ? "SRD / SLD sign-off" : approval.kind === "test_plan" ? "Test plan sign-off" : approval.kind === "decisions" ? "Architecture decisions sign-off" : approval.kind === "security_risk" ? "Security risk acceptance" : approval.kind === "design" ? "Design brief and artifacts sign-off" : approval.kind === "release" ? "Release sign-off" : approval.kind === "production_release" ? "Production release" : approval.kind === "lessons" ? "Lessons learned (skill changes)" : approval.kind === "hire" ? "Team request (hire)" : "Workflow approval step"} · {new Date(approval.createdAt).toLocaleString()}</p>
                   </li>
                 ))}
               </ul>

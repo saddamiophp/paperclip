@@ -30,6 +30,16 @@ The server derives the stage from the records (`GET /companies/:companyId/projec
 - **No separate test plan approval.** The release check "Test plan covers every must-have requirement" passes with an approved plan, or with a written plan that covers every must-have. The checks that every must-have passes its tests and nothing fails still apply. The production release card shows these checks live, so the release sign-off is where the tests are reviewed. Submitting the plan for its own approval is still possible, for stricter QA.
 - **Delivery records are optional.** Tests, Security and Release (plus the optional Design and Decisions) sit under "Delivery records" on the project page. They show what agents report as they deliver. Nothing in the flow waits on them. The hand-built Workflow tab was removed, because the manager plans the work. Release readiness requires the SRD, not an SLD.
 
+## After the handover
+
+These parts reuse what Paperclip already provides. The Factory adds only the prompts, the links between records, and the cards on the project page.
+
+- **Team gaps (hire approvals).** If the work needs a role the team lacks, the manager asks for it with Paperclip's `POST /companies/:companyId/agent-hires`, linked to its delivery task through `sourceIssueIds` and inheriting its runtime (`inheritRuntimeFrom: "caller"`). It never creates agents directly. The board approves or declines the hire on the project page ("Team requests") or in Approvals. The Command Center shows pending hires as kind `hire`.
+- **Project spend (budgets).** The Delivery card shows the project's spend from Paperclip's cost ledger (`costs/by-project`). If the project has a budget policy (`budgets/overview`), it also shows this month's spend against that budget. "Set a budget" opens the project's existing Budget tab. Hard stops and alerts are Paperclip's own; the Factory does not add a second budget.
+- **Lessons learned (skills).** Once delivery is done, the manager gets a retrospective task, once per delivery (job kind `retrospective`, migration 0532). It writes a `factory-retrospective` document: lessons, plus a JSON block of up to 10 proposed skill changes. It then asks for a `request_board_approval` with the `factoryLearning` marker. After approval, it applies the changes through Paperclip's skill APIs. Every change becomes a new skill version, so restoring a version in Skill Studio is the rollback. Proposals may never touch permissions, budgets or approval rules. The page shows the proposals while the board decides. A failed or cancelled retrospective is restarted with `POST …/factory/idea/retrospective`.
+
+Not rebuilt, because Paperclip already has them: Jira and Figma (connected apps), scheduled work (routines), watchdogs and recovery (enforced outcomes), skill evals (Skill Studio), and the approval inbox.
+
 ## API
 
 | Method | Path (under `/companies/:companyId/projects/:projectId/factory`) | Body |
@@ -39,5 +49,6 @@ The server derives the stage from the records (`GET /companies/:companyId/projec
 | POST | `/idea/answers` | `{ answers: { q1: "…" }, agentId? }` |
 | POST | `/idea/srd/revise` | `{ feedback, agentId? }` |
 | POST | `/idea/handover` | |
+| POST | `/idea/retrospective` | |
 
 Approving uses the existing `POST …/factory/documents/srd/submit` and then `POST /approvals/:id/approve`.
