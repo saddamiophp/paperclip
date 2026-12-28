@@ -274,7 +274,7 @@ describeEmbeddedPostgres("factory project intake and specification", () => {
       await generation.reconcileJobs(companyId, projectId);
       const drafts = await generation.readDocuments(companyId, projectId);
       expect(drafts.map((doc) => [doc.kind, doc.status, doc.version])).toEqual([["srd", "draft", 1], ["sld", "draft", 1]]);
-      expect((await generation.handoff(companyId, projectId))).toMatchObject({ ready: false, missing: ["Approve the SRD", "Approve the SLD"] });
+      expect((await generation.handoff(companyId, projectId))).toMatchObject({ ready: false, missing: ["Approve the SRD"] });
 
       for (const kind of ["srd", "sld"] as const) {
         const submitted = await generation.submitDocument(companyId, projectId, kind, actor);

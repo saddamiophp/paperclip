@@ -65,7 +65,8 @@ export const recordFactoryTestResultSchema = z.object({
 export type RecordFactoryTestResultInput = z.infer<typeof recordFactoryTestResultSchema>;
 
 export const startFactoryTestPlanGenerationSchema = z.object({
-  agentId: z.string().uuid(),
+  /** Optional: without it the server picks an agent by role. */
+  agentId: z.string().uuid().optional(),
   feedback: z.string().trim().max(5_000).optional(),
 }).strict();
 export type StartFactoryTestPlanGenerationInput = z.infer<typeof startFactoryTestPlanGenerationSchema>;

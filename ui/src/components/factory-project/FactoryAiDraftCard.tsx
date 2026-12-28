@@ -8,7 +8,8 @@ import type { FactoryGenerationJob } from "../../api/factory-projects";
 const LAST_AGENT_KEY = "paperclip.factory.draftingAgent";
 
 export interface FactoryDraftRequest {
-  agentId: string;
+  /** Absent when the server picks the agent by role. */
+  agentId?: string;
   brief?: string;
   feedback?: string;
 }
@@ -30,7 +31,7 @@ function jobResultText(job: FactoryGenerationJob): string {
     return `Imported ${Number(result.decisionCount ?? 0)} new decisions. Review them, then submit them for approval.`;
   }
   if (job.kind === "test_plan") {
-    return `Imported ${Number(result.testCaseCount ?? 0)} test cases. Review the coverage, then submit the test plan for approval.`;
+    return `Imported ${Number(result.testCaseCount ?? 0)} test cases. You sign them off with the production release; submitting the plan on its own is optional.`;
   }
   const documents = Array.isArray(result.documents) ? (result.documents as string[]).map((kind) => kind.toUpperCase()).join(" and ") : "the documents";
   return `Imported ${documents}. Review and edit them, then submit each for approval.`;
@@ -38,7 +39,8 @@ function jobResultText(job: FactoryGenerationJob): string {
 
 /**
  * Starts an AI drafting task and shows its progress. The draft is written by
- * the chosen Paperclip agent as a normal task, so its run, cost and output are
+ * a Paperclip agent as a normal task (chosen here, or picked by role when no
+ * agent list is given), so its run, cost and output are
  * visible on that task; the result lands here as a draft for people to review.
  */
 export function FactoryAiDraftCard({
@@ -54,7 +56,8 @@ export function FactoryAiDraftCard({
 }: {
   title: string;
   description: string;
-  agents: Array<{ id: string; name: string; status: string }>;
+  /** Omit to let the server pick the agent by role; no choice is shown. */
+  agents?: Array<{ id: string; name: string; status: string }>;
   job: FactoryGenerationJob | null;
   withBrief: boolean;
   initialBrief?: string | null;
@@ -63,7 +66,8 @@ export function FactoryAiDraftCard({
   disabledReason?: string | null;
   onGenerate: (request: FactoryDraftRequest) => Promise<void>;
 }) {
-  const usableAgents = agents.filter((agent) => agent.status !== "terminated" && agent.status !== "pending_approval");
+  const chooseAgent = agents !== undefined;
+  const usableAgents = (agents ?? []).filter((agent) => agent.status !== "terminated" && agent.status !== "pending_approval");
   const [agentId, setAgentId] = useState(() => localStorage.getItem(LAST_AGENT_KEY) ?? "");
   const [brief, setBrief] = useState(initialBrief ?? "");
   const [feedback, setFeedback] = useState("");
@@ -75,21 +79,21 @@ export function FactoryAiDraftCard({
   }, [initialBrief]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (usableAgents.length > 0 && !usableAgents.some((agent) => agent.id === agentId)) setAgentId(usableAgents[0]!.id);
-  }, [usableAgents, agentId]);
+    if (chooseAgent && usableAgents.length > 0 && !usableAgents.some((agent) => agent.id === agentId)) setAgentId(usableAgents[0]!.id);
+  }, [chooseAgent, usableAgents, agentId]);
 
   const running = job?.status === "running";
   const briefTooShort = withBrief && brief.trim().length < 20;
-  const blocked = Boolean(disabledReason) || running || busy || !agentId || briefTooShort;
+  const blocked = Boolean(disabledReason) || running || busy || (chooseAgent && !agentId) || briefTooShort;
 
   async function generate() {
     if (blocked) return;
     setBusy(true);
     setError(null);
     try {
-      localStorage.setItem(LAST_AGENT_KEY, agentId);
+      if (chooseAgent) localStorage.setItem(LAST_AGENT_KEY, agentId);
       await onGenerate({
-        agentId,
+        ...(chooseAgent ? { agentId } : {}),
         ...(withBrief ? { brief: brief.trim() } : {}),
         ...(hasDraft && feedback.trim() ? { feedback: feedback.trim() } : {}),
       });
@@ -168,13 +172,15 @@ export function FactoryAiDraftCard({
       ) : null}
 
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <label className="block min-w-56 flex-1 space-y-1.5 text-xs text-muted-foreground sm:max-w-xs">
-          Drafting agent
-          <select className={fieldClass} value={agentId} disabled={running || usableAgents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
-            {usableAgents.length === 0 ? <option value="">No agents available</option> : null}
-            {usableAgents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-          </select>
-        </label>
+        {chooseAgent ? (
+          <label className="block min-w-56 flex-1 space-y-1.5 text-xs text-muted-foreground sm:max-w-xs">
+            Drafting agent
+            <select className={fieldClass} value={agentId} disabled={running || usableAgents.length === 0} onChange={(event) => setAgentId(event.target.value)}>
+              {usableAgents.length === 0 ? <option value="">No agents available</option> : null}
+              {usableAgents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select>
+          </label>
+        ) : <span className="text-xs text-muted-foreground">The agent is picked by role.</span>}
         <Button size="sm" onClick={() => void generate()} disabled={blocked}>
           <Sparkles className="mr-1.5 h-3.5 w-3.5" />
           {busy ? "Starting…" : running ? "Drafting…" : hasDraft ? "Regenerate with AI" : "Generate with AI"}

@@ -42,6 +42,8 @@ export interface FactoryReleaseReadinessInput {
   srdVersion: number;
   sldVersion: number;
   testPlanVersion: number;
+  /** Test cases on the plan, approved or not. */
+  testCaseCount: number;
   trace: FactoryReleaseTraceRow[];
   security: { blocking: number; unresolved: number; awaitingVerification: number };
   decisions: { baselineVersion: number; drafts: number };
@@ -61,21 +63,28 @@ function listKeys(keys: string[]) {
 export function computeFactoryReleaseReadiness(input: FactoryReleaseReadinessInput): FactoryReleaseReadiness {
   const must = input.trace.filter((row) => row.priority === "must");
   const mustNotPassing = must.filter((row) => row.status !== "passing");
+  const mustUncovered = must.filter((row) => row.status === "uncovered");
   const failing = input.trace.filter((row) => row.status === "failing");
   const otherNotPassing = input.trace.filter((row) => row.priority !== "must" && row.status !== "passing");
   const checks: FactoryReleaseCheck[] = [
     {
-      key: "spec", label: "Specification approved", level: "required",
+      key: "spec", label: "Requirements approved", level: "required",
       passed: input.specVersion > 0, detail: input.specVersion > 0 ? `baseline v${input.specVersion}` : "not approved",
     },
     {
-      key: "documents", label: "SRD and SLD approved", level: "required",
-      passed: input.srdVersion > 0 && input.sldVersion > 0,
-      detail: `SRD ${input.srdVersion > 0 ? `v${input.srdVersion}` : "not approved"} · SLD ${input.sldVersion > 0 ? `v${input.sldVersion}` : "not approved"}`,
+      // The SRD carries the solution design; a separate SLD is optional.
+      key: "documents", label: "SRD approved", level: "required",
+      passed: input.srdVersion > 0,
+      detail: `SRD ${input.srdVersion > 0 ? `v${input.srdVersion}` : "not approved"}${input.sldVersion > 0 ? ` · SLD v${input.sldVersion}` : ""}`,
     },
     {
-      key: "test_plan", label: "Test plan approved", level: "required",
-      passed: input.testPlanVersion > 0, detail: input.testPlanVersion > 0 ? `v${input.testPlanVersion}` : "not approved",
+      // The release sign-off is the test plan's review: an approved plan passes,
+      // and so does a written plan that covers every must-have requirement.
+      key: "test_plan", label: "Test plan covers every must-have requirement", level: "required",
+      passed: input.testPlanVersion > 0 || (input.testCaseCount > 0 && mustUncovered.length === 0),
+      detail: input.testPlanVersion > 0 ? `approved v${input.testPlanVersion}`
+        : input.testCaseCount === 0 ? "not written"
+        : mustUncovered.length === 0 ? `${input.testCaseCount} test cases` : `uncovered: ${listKeys(mustUncovered.map((row) => row.key))}`,
     },
     {
       key: "must_passing", label: "Every must-have requirement passes its tests", level: "required",

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   agents,
   approvals,
@@ -13,6 +13,7 @@ import {
   factoryRequirements,
   factoryTestCases,
   factoryTestPlans,
+  issueApprovals,
   issues,
   projectAccessMembers,
   projects,
@@ -21,6 +22,17 @@ import {
 import {
   FACTORY_DOCUMENT_DEFINITIONS,
   FACTORY_DOCUMENT_KINDS,
+  FACTORY_IDEA_DRAFTER_ROLES,
+  FACTORY_IDEA_MANAGER_ROLES,
+  FACTORY_RECORD_AGENT_ROLES,
+  parseFactoryIdeaQuestions,
+  parseFactoryIdeaSrd,
+  pruneFactoryIdeaAnswers,
+  type AnswerFactoryIdeaInput,
+  type FactoryIdeaQuestion,
+  type FactoryIdeaStage,
+  type ReviseFactoryIdeaSrdInput,
+  type StartFactoryIdeaInput,
   FACTORY_GENERATION_DOCUMENT_KEYS,
   FACTORY_INTAKE_QUESTIONNAIRE,
   MAX_FACTORY_DESIGN_BRIEF_LENGTH,
@@ -49,7 +61,8 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { documentService } from "./documents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueService } from "./issues.js";
-import { decisionsTaskDescription, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
+import { decisionsTaskDescription, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
+import { applyFactoryRequirementBaseline } from "./factory-projects.js";
 import { factorySupersedableDecisionKeys, replaceFactoryDraftDecisions } from "./factory-decisions.js";
 import { importFactoryDesignBriefDraft } from "./factory-design.js";
 import { replaceFactoryTestCases } from "./factory-testing.js";
@@ -78,6 +91,9 @@ export interface FactoryGenerationDeps {
 }
 
 const UNAVAILABLE_AGENT_STATUSES = new Set(["terminated", "pending_approval"]);
+/** Agents picked automatically must also be awake: a paused agent never starts the task. */
+const UNPICKABLE_AGENT_STATUSES = new Set([...UNAVAILABLE_AGENT_STATUSES, "paused"]);
+const IDEA_KINDS = ["idea_questions", "idea_srd", "handover"] as const;
 const EDITABLE_DOCUMENT_STATUSES: ReadonlySet<FactoryDocumentStatus> = new Set(["draft", "approved", "changes_requested"]);
 
 function actorFields(actor: FactoryGenerationActor) {
@@ -117,6 +133,37 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       if (!member) {
         throw unprocessable(`This project is private and ${agent.name} is not one of its access members. Add the agent to the project's access list, or make the project open.`, { code: "agent_not_project_member" });
       }
+    }
+    return agent;
+  }
+
+  /** The first usable agent, by createdAt, whose role comes earliest in `roles`. */
+  async function findAgentByRoles(companyId: string, roles: readonly string[]) {
+    const rows = await db.select({ id: agents.id, name: agents.name, status: agents.status, role: agents.role, title: agents.title })
+      .from(agents)
+      .where(eq(agents.companyId, companyId))
+      .orderBy(asc(agents.createdAt));
+    const usable = rows.filter((row) => !UNPICKABLE_AGENT_STATUSES.has(row.status));
+    for (const role of roles) {
+      const match = usable.find((row) => row.role === role);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  /** The chosen agent, or the role-picked one; null when the company has none. */
+  async function pickAgent(companyId: string, project: { id: string; visibility: string }, roles: readonly string[], preferredId?: string) {
+    if (preferredId) return requireDraftingAgent(companyId, project, preferredId);
+    const match = await findAgentByRoles(companyId, roles);
+    return match ? requireDraftingAgent(companyId, project, match.id) : null;
+  }
+
+  /** The chosen agent for a delivery record, or the role-picked one. */
+  async function requireRecordAgent(companyId: string, project: { id: string; visibility: string }, kind: keyof typeof FACTORY_RECORD_AGENT_ROLES, agentId?: string) {
+    const agent = await pickAgent(companyId, project, FACTORY_RECORD_AGENT_ROLES[kind], agentId);
+    if (!agent) {
+      const roles = FACTORY_RECORD_AGENT_ROLES[kind].filter((role) => role !== "general").join(", ");
+      throw unprocessable(`Add an agent with one of these roles: ${roles}.`, { code: "no_record_agent" });
     }
     return agent;
   }
@@ -381,6 +428,71 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     return finishJob(tx, job, "imported", { result: { version } }, publications);
   }
 
+  async function importIdeaQuestions(tx: Tx, job: JobRow, publications: ActivityPublication[]) {
+    const key = FACTORY_GENERATION_DOCUMENT_KEYS.idea_questions;
+    const document = await documentsSvc.getIssueDocumentByKey(job.issueId!, key);
+    if (!document?.body?.trim()) {
+      return finishJob(tx, job, "failed", { error: `The agent finished without writing the "${key}" document.` }, publications);
+    }
+    let parsed;
+    try {
+      parsed = parseFactoryIdeaQuestions(document.body);
+    } catch (error) {
+      return finishJob(tx, job, "failed", { error: error instanceof Error ? error.message : "The questions could not be read." }, publications);
+    }
+    // Fresh questions get fresh answers: ids restart at q1 on every draft.
+    await tx.update(factoryProjectIntakes).set({ questions: parsed.questions, questionAnswers: {}, updatedAt: new Date() })
+      .where(and(eq(factoryProjectIntakes.companyId, job.companyId), eq(factoryProjectIntakes.projectId, job.projectId)));
+    return finishJob(tx, job, "imported", { warnings: parsed.warnings, result: { questionCount: parsed.questions.length } }, publications);
+  }
+
+  /** The SRD becomes the reviewable draft and its JSON block the draft requirements. */
+  async function importIdeaSrd(tx: Tx, job: JobRow, publications: ActivityPublication[]) {
+    const key = FACTORY_GENERATION_DOCUMENT_KEYS.srd;
+    const document = await documentsSvc.getIssueDocumentByKey(job.issueId!, key);
+    if (!document?.body?.trim()) {
+      return finishJob(tx, job, "failed", { error: `The agent finished without writing the "${key}" document.` }, publications);
+    }
+    const draft = parseFactoryIdeaSrd(document.body);
+    const row = await documentRow(tx, job.companyId, job.projectId, "srd", true);
+    if (row.status === "in_review") {
+      return finishJob(tx, job, "failed", { error: "The SRD went into review while the draft was being written, so the draft was not imported.", warnings: draft.warnings }, publications);
+    }
+    await tx.insert(factoryProjectSpecs).values({ companyId: job.companyId, projectId: job.projectId }).onConflictDoNothing();
+    const [spec] = await tx.select().from(factoryProjectSpecs)
+      .where(and(eq(factoryProjectSpecs.companyId, job.companyId), eq(factoryProjectSpecs.projectId, job.projectId)))
+      .for("update");
+    if (spec!.status === "in_review") {
+      return finishJob(tx, job, "failed", { error: "The specification is in review, so the SRD's requirements were not imported. Decide that approval first.", warnings: draft.warnings }, publications);
+    }
+    const now = new Date();
+    await tx.update(factoryProjectDocuments).set({
+      body: draft.body.slice(0, 200_000),
+      status: "draft",
+      version: row.version + 1,
+      generatedByJobId: job.id,
+      reviewNote: null,
+      updatedAt: now,
+    }).where(eq(factoryProjectDocuments.id, row.id));
+    if (draft.requirements.length > 0) {
+      // Same rule as the specification draft: a new set replaces the drafts and keys keep counting up.
+      await tx.delete(factoryRequirements)
+        .where(and(eq(factoryRequirements.companyId, job.companyId), eq(factoryRequirements.projectId, job.projectId)));
+      let number = spec!.nextRequirementNumber;
+      await tx.insert(factoryRequirements).values(draft.requirements.map((requirement) => {
+        const entry = { companyId: job.companyId, projectId: job.projectId, number, key: factoryRequirementKey(number), ...requirement };
+        number += 1;
+        return entry;
+      }));
+      await tx.update(factoryProjectSpecs).set({ nextRequirementNumber: number, status: "draft", updatedAt: now })
+        .where(eq(factoryProjectSpecs.id, spec!.id));
+    }
+    return finishJob(tx, job, "imported", {
+      warnings: draft.warnings,
+      result: { version: row.version + 1, requirementCount: draft.requirements.length },
+    }, publications);
+  }
+
   /** Imports or closes the project's running jobs whose task has finished. */
   async function reconcileJobs(companyId: string, projectId: string) {
     const running = await db.select({ id: factoryGenerationJobs.id }).from(factoryGenerationJobs).where(and(
@@ -404,7 +516,11 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         else if (job.kind === "test_plan") await importTestPlan(tx, job, publications);
         else if (job.kind === "decisions") await importDecisions(tx, job, publications);
         else if (job.kind === "security_review") await importSecurityReview(tx, job, publications);
-        else await importDesignBrief(tx, job, publications);
+        else if (job.kind === "design_brief") await importDesignBrief(tx, job, publications);
+        else if (job.kind === "idea_questions") await importIdeaQuestions(tx, job, publications);
+        else if (job.kind === "idea_srd") await importIdeaSrd(tx, job, publications);
+        // The delivery task is done: the manager reports in its delivery-report document.
+        else await finishJob(tx, job, "imported", { result: { delivered: true } }, publications);
       });
       for (const publication of publications) publishActivity(publication);
     }
@@ -427,7 +543,17 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       const row = rows.find((item) => item.job.kind === kind);
       return row ? { ...row.job, issueIdentifier: row.issueIdentifier, issueStatus: row.issueStatus, agentName: row.agentName } : null;
     };
-    return { intake_spec: latest("intake_spec"), sdlc_docs: latest("sdlc_docs"), test_plan: latest("test_plan"), decisions: latest("decisions"), security_review: latest("security_review"), design_brief: latest("design_brief") };
+    return {
+      intake_spec: latest("intake_spec"),
+      sdlc_docs: latest("sdlc_docs"),
+      test_plan: latest("test_plan"),
+      decisions: latest("decisions"),
+      security_review: latest("security_review"),
+      design_brief: latest("design_brief"),
+      idea_questions: latest("idea_questions"),
+      idea_srd: latest("idea_srd"),
+      handover: latest("handover"),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -444,6 +570,35 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     const [row] = lock ? await query.for("update") : await query;
     if (!row) throw new Error("Factory document row missing after upsert");
     return row;
+  }
+
+  /**
+   * On the idea path the SRD carries the requirements, so its approval also
+   * makes them the project's approved baseline. Projects on the older path,
+   * which approve the specification separately, are left alone.
+   */
+  async function approveIdeaBaseline(
+    tx: Tx,
+    companyId: string,
+    projectId: string,
+    approvalId: string,
+    reviewNote: string | null,
+    system: { actorType: "system"; actorId: string; responsibleUserIdOverride: string | null },
+    publications: ActivityPublication[],
+  ) {
+    const [intake] = await tx.select({ questions: factoryProjectIntakes.questions }).from(factoryProjectIntakes)
+      .where(and(eq(factoryProjectIntakes.companyId, companyId), eq(factoryProjectIntakes.projectId, projectId)));
+    if (!intake?.questions) return;
+    await tx.insert(factoryProjectSpecs).values({ companyId, projectId }).onConflictDoNothing();
+    const [spec] = await tx.select().from(factoryProjectSpecs)
+      .where(and(eq(factoryProjectSpecs.companyId, companyId), eq(factoryProjectSpecs.projectId, projectId)))
+      .for("update");
+    if (!spec || spec.status === "in_review") return;
+    const { baselineVersion, requirementCount } = await applyFactoryRequirementBaseline(tx, spec, companyId, projectId, { now: new Date(), reviewNote });
+    await logActivity(tx as unknown as Db, {
+      companyId, ...system, action: "factory_spec.approved", entityType: "project", entityId: projectId,
+      details: { approvalId, baselineVersion, requirementCount, via: "srd" },
+    }, publications);
   }
 
   /** Applies decided document approvals; same rules as the specification. */
@@ -470,6 +625,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
             companyId, ...system, action: "factory_document.approved", entityType: "project", entityId: projectId,
             details: { kind: row.kind, version: row.version, approvalId: row.approvalId },
           }, publications);
+          if (row.kind === "srd") await approveIdeaBaseline(tx, companyId, projectId, row.approvalId, approval.decisionNote, system, publications);
         } else {
           const status: FactoryDocumentStatus = approval.status === "cancelled" ? "draft" : "changes_requested";
           await tx.update(factoryProjectDocuments).set({ status, reviewNote: approval.decisionNote, updatedAt: now })
@@ -522,6 +678,13 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     return { intake: intake ?? null, spec: spec ?? null };
   }
 
+  /** The approved SLD, or the approved SRD whose solution design section stands in for it. */
+  async function approvedDesignSource(companyId: string, projectId: string) {
+    const docs = await db.select({ kind: factoryProjectDocuments.kind, approvedBody: factoryProjectDocuments.approvedBody }).from(factoryProjectDocuments)
+      .where(and(eq(factoryProjectDocuments.companyId, companyId), eq(factoryProjectDocuments.projectId, projectId)));
+    return docs.find((doc) => doc.kind === "sld")?.approvedBody ?? docs.find((doc) => doc.kind === "srd")?.approvedBody ?? null;
+  }
+
   /** Whether the approved document pack is complete, and the versions it holds. */
   async function handoff(companyId: string, projectId: string) {
     await reconcileDocuments(companyId, projectId);
@@ -539,9 +702,8 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     const doc = (kind: FactoryDocumentKind) => rows.find((row) => row.kind === kind) ?? null;
     const missing: string[] = [];
     if (!spec || spec.baselineVersion === 0) missing.push("Approve the specification");
-    for (const kind of FACTORY_DOCUMENT_KINDS) {
-      if (!doc(kind)?.approvedVersion) missing.push(`Approve the ${documentKindLabel(kind)}`);
-    }
+    // The SRD is required. The SLD is optional: on the idea path the SRD holds the solution design.
+    if (!doc("srd")?.approvedVersion) missing.push("Approve the SRD");
     return {
       ready: missing.length === 0,
       missing,
@@ -565,12 +727,351 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     };
   }
 
-  return {
+  // -------------------------------------------------------------------------
+  // Idea-to-delivery path
+  // -------------------------------------------------------------------------
+
+  async function readIdeaRecords(companyId: string, projectId: string) {
+    const [intake] = await db.select().from(factoryProjectIntakes)
+      .where(and(eq(factoryProjectIntakes.companyId, companyId), eq(factoryProjectIntakes.projectId, projectId)));
+    const [srd] = await db.select().from(factoryProjectDocuments).where(and(
+      eq(factoryProjectDocuments.companyId, companyId), eq(factoryProjectDocuments.projectId, projectId), eq(factoryProjectDocuments.kind, "srd"),
+    ));
+    return { intake: intake ?? null, srd: srd ?? null };
+  }
+
+  async function requireNoRunningIdeaJob(companyId: string, projectId: string) {
+    const [running] = await db.select({ kind: factoryGenerationJobs.kind }).from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId),
+      eq(factoryGenerationJobs.projectId, projectId),
+      eq(factoryGenerationJobs.status, "running"),
+      inArray(factoryGenerationJobs.kind, [...IDEA_KINDS]),
+    ));
+    if (running) throw conflict("An agent is already working on this project. Wait for it, or cancel its task.");
+  }
+
+  function requireNotHandedOver(srd: DocumentRow | null) {
+    if (srd?.status === "in_review") throw conflict("The SRD is waiting for approval. Approve it or reject it first.");
+    if (srd?.status === "approved" && srd.approvedVersion > 0) throw conflict("The SRD is approved and delivery has started.");
+  }
+
+  async function requireIdeaDrafter(companyId: string, project: { id: string; visibility: string }, agentId?: string) {
+    const agent = await pickAgent(companyId, project, FACTORY_IDEA_DRAFTER_ROLES, agentId);
+    if (!agent) {
+      throw unprocessable("Add an agent with the CTO or PM role to draft the questions and the SRD.", { code: "no_drafting_agent" });
+    }
+    return agent;
+  }
+
+  function questionsWithAnswers(questions: FactoryIdeaQuestion[], answers: Record<string, string>) {
+    return questions.map((question) => ({ question: question.question, answer: answers[question.id] ?? null, assumption: question.assumption }));
+  }
+
+  async function nextRequirementKey(companyId: string, projectId: string) {
+    const [spec] = await db.select({ next: factoryProjectSpecs.nextRequirementNumber }).from(factoryProjectSpecs)
+      .where(and(eq(factoryProjectSpecs.companyId, companyId), eq(factoryProjectSpecs.projectId, projectId)));
+    return factoryRequirementKey(spec?.next ?? 1);
+  }
+
+  async function dispatchIdeaSrd(
+    companyId: string,
+    project: { id: string; name: string; visibility: string },
+    actor: FactoryGenerationActor,
+    input: { agentId?: string; feedback: string | null; current: string | null; idea: string; questions: FactoryIdeaQuestion[]; answers: Record<string, string> },
+  ) {
+    const agent = await requireIdeaDrafter(companyId, project, input.agentId);
+    return dispatch({
+      companyId, projectId: project.id, kind: "idea_srd", agentId: agent.id, actor,
+      feedback: input.feedback,
+      title: `Write the SRD: ${project.name}`,
+      description: ideaSrdTaskDescription({
+        projectName: project.name,
+        idea: input.idea,
+        questions: questionsWithAnswers(input.questions, input.answers),
+        feedback: input.feedback,
+        current: input.current,
+        firstRequirementKey: await nextRequirementKey(companyId, project.id),
+      }),
+    });
+  }
+
+  /**
+   * Hands an approved SRD to the Workflow Automation Manager, once per
+   * approval: a handover started after the SRD's latest approval counts, even
+   * a failed or cancelled one, which a person restarts explicitly.
+   */
+  async function ensureHandover(companyId: string, projectId: string, options: { force?: boolean } = {}) {
+    const project = await requireProject(companyId, projectId);
+    if (project.archivedAt) return null;
+    const { intake, srd } = await readIdeaRecords(companyId, projectId);
+    if (!intake?.questions || !srd || srd.status !== "approved" || !srd.approvedBody || !srd.approvedAt) return null;
+    const [latest] = await db.select().from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "handover"),
+    )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
+    if (latest?.status === "running") return null;
+    if (latest && latest.createdAt >= srd.approvedAt && !options.force) return null;
+    const manager = await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES);
+    if (!manager) return null;
+    await requireDraftingAgent(companyId, project, manager.id);
+    const [approval] = srd.approvalId
+      ? await db.select({ decidedByUserId: approvals.decidedByUserId }).from(approvals).where(and(eq(approvals.companyId, companyId), eq(approvals.id, srd.approvalId)))
+      : [];
+    const team = (await db.select({ id: agents.id, name: agents.name, role: agents.role, title: agents.title, status: agents.status })
+      .from(agents).where(eq(agents.companyId, companyId)).orderBy(asc(agents.createdAt)))
+      .filter((agent) => agent.id !== manager.id && !UNAVAILABLE_AGENT_STATUSES.has(agent.status));
+    const { spec } = await readSpecState(companyId, projectId);
+    try {
+      return await dispatch({
+        companyId, projectId, kind: "handover", agentId: manager.id,
+        actor: { userId: approval?.decidedByUserId ?? null },
+        feedback: null,
+        title: `Deliver ${project.name}`,
+        description: handoverTaskDescription({
+          companyId,
+          projectId,
+          projectName: project.name,
+          srdVersion: srd.approvedVersion,
+          srd: srd.approvedBody,
+          requirements: (spec?.approvedBaseline ?? []) as FactoryRequirementBaselineEntry[],
+          team,
+        }),
+      });
+    } catch (error) {
+      // Two readers raced to hand over; the other one won.
+      const code = (error as { code?: string; cause?: { code?: string } }).code ?? (error as { cause?: { code?: string } }).cause?.code;
+      if ((error instanceof Error && /already being generated/.test(error.message)) || code === "23505") return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Once the SRD is approved, the test plan and the security review start on
+   * their own, once per approval, with role-picked agents. A record whose
+   * agent role is missing is skipped; it can still be started from its tab.
+   */
+  async function ensureIdeaRecords(companyId: string, projectId: string) {
+    const { intake, srd } = await readIdeaRecords(companyId, projectId);
+    if (!intake?.questions || srd?.status !== "approved" || !srd.approvedAt) return;
+    const [approval] = srd.approvalId
+      ? await db.select({ decidedByUserId: approvals.decidedByUserId }).from(approvals).where(and(eq(approvals.companyId, companyId), eq(approvals.id, srd.approvalId)))
+      : [];
+    const actor = { userId: approval?.decidedByUserId ?? null };
+    const starts = { test_plan: service.startTestPlan, security_review: service.startSecurityReview } as const;
+    for (const kind of ["test_plan", "security_review"] as const) {
+      const [latest] = await db.select({ createdAt: factoryGenerationJobs.createdAt }).from(factoryGenerationJobs).where(and(
+        eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, kind),
+      )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
+      if (latest && latest.createdAt >= srd.approvedAt) continue;
+      try {
+        await starts[kind](companyId, projectId, actor, {});
+      } catch (error) {
+        // No agent with a fitting role, a review in progress, or a concurrent start: leave it to the tab.
+        const status = (error as { status?: number }).status;
+        const code = (error as { code?: string; cause?: { code?: string } }).code ?? (error as { cause?: { code?: string } }).cause?.code;
+        if (status !== 409 && status !== 422 && code !== "23505") throw error;
+      }
+    }
+  }
+
+  function ideaStage(input: {
+    intake: typeof factoryProjectIntakes.$inferSelect | null;
+    srd: DocumentRow | null;
+    jobs: Awaited<ReturnType<typeof latestJobs>>;
+  }): FactoryIdeaStage {
+    const { intake, srd, jobs } = input;
+    if (jobs.idea_questions?.status === "running") return "questions_drafting";
+    if (jobs.idea_srd?.status === "running") return "srd_drafting";
+    if (srd?.status === "approved" && srd.approvedVersion > 0) {
+      if (jobs.handover?.status === "running") return "building";
+      if (jobs.handover?.status === "imported" && srd.approvedAt && jobs.handover.createdAt >= srd.approvedAt) return "delivered";
+      return "handing_over";
+    }
+    if (srd?.status === "in_review") return "srd_in_approval";
+    if (srd?.body.trim() && intake?.questions) return "srd_review";
+    if (intake?.brief && intake.questions) return "answering";
+    return "idea";
+  }
+
+  /** Everything the idea page shows, after importing finished drafts and starting a due handover. */
+  async function ideaState(companyId: string, projectId: string) {
+    const project = await requireProject(companyId, projectId);
+    await reconcileJobs(companyId, projectId);
+    await reconcileDocuments(companyId, projectId);
+    await ensureHandover(companyId, projectId);
+    await ensureIdeaRecords(companyId, projectId);
+    const jobs = await latestJobs(companyId, projectId);
+    const { intake, srd } = await readIdeaRecords(companyId, projectId);
+    const { spec } = await readSpecState(companyId, projectId);
+    const requirements = await db.select({ key: factoryRequirements.key, title: factoryRequirements.title, priority: factoryRequirements.priority, kind: factoryRequirements.kind })
+      .from(factoryRequirements)
+      .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
+      .orderBy(asc(factoryRequirements.number));
+    const [drafter, manager] = await Promise.all([
+      findAgentByRoles(companyId, FACTORY_IDEA_DRAFTER_ROLES),
+      findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES),
+    ]);
+    let delivery: { issueId: string; identifier: string | null; status: string | null; tasks: Record<string, number>; total: number } | null = null;
+    if (jobs.handover?.issueId) {
+      const children = await db.select({ status: issues.status, count: count() }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.parentId, jobs.handover.issueId)))
+        .groupBy(issues.status);
+      const tasks = Object.fromEntries(children.map((row) => [row.status, Number(row.count)]));
+      delivery = {
+        issueId: jobs.handover.issueId,
+        identifier: jobs.handover.issueIdentifier ?? null,
+        status: jobs.handover.issueStatus ?? null,
+        tasks,
+        total: Object.values(tasks).reduce((sum, value) => sum + value, 0),
+      };
+    }
+    // The manager asks for a production release as a board approval linked to its delivery task.
+    let releaseApproval: { id: string; status: string; title: string | null; summary: string | null; decisionNote: string | null; createdAt: Date } | null = null;
+    if (jobs.handover?.issueId) {
+      const linked = db.select({ approvalId: issueApprovals.approvalId }).from(issueApprovals)
+        .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, jobs.handover.issueId)));
+      const [row] = await db.select({
+        id: approvals.id,
+        status: approvals.status,
+        title: sql<string | null>`${approvals.payload}->>'title'`,
+        summary: sql<string | null>`${approvals.payload}->>'summary'`,
+        decisionNote: approvals.decisionNote,
+        createdAt: approvals.createdAt,
+      }).from(approvals).where(and(
+        eq(approvals.companyId, companyId),
+        eq(approvals.type, "request_board_approval"),
+        or(
+          inArray(approvals.id, linked),
+          sql`${approvals.payload}->'factoryProductionRelease'->>'projectId' = ${projectId}`,
+        ),
+      )).orderBy(desc(approvals.createdAt)).limit(1);
+      releaseApproval = row ?? null;
+    }
+    let approval: { id: string; status: string } | null = null;
+    if (srd?.approvalId) {
+      const [row] = await db.select({ id: approvals.id, status: approvals.status }).from(approvals)
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.id, srd.approvalId)));
+      approval = row ?? null;
+    }
+    return {
+      project: { id: project.id, name: project.name },
+      stage: ideaStage({ intake, srd, jobs }),
+      idea: intake?.brief ?? null,
+      questions: intake?.questions ?? null,
+      answers: intake?.questionAnswers ?? {},
+      srd: {
+        body: srd?.body ?? "",
+        status: (srd?.status ?? "draft") as FactoryDocumentStatus,
+        version: srd?.version ?? 0,
+        approvedVersion: srd?.approvedVersion ?? 0,
+        approvedAt: srd?.approvedAt ?? null,
+        reviewNote: srd?.reviewNote ?? null,
+        approval,
+      },
+      requirements,
+      baselineVersion: spec?.baselineVersion ?? 0,
+      jobs: { questions: jobs.idea_questions, srd: jobs.idea_srd, handover: jobs.handover },
+      agents: {
+        drafter: drafter ? { id: drafter.id, name: drafter.name, role: drafter.role } : null,
+        manager: manager ? { id: manager.id, name: manager.name, role: manager.role } : null,
+      },
+      delivery,
+      releaseApproval,
+    };
+  }
+
+  const service = {
     reconcileJobs,
     latestJobs,
     readDocuments,
     reconcileDocuments,
     handoff,
+    ideaState,
+
+    /** Saves the idea and asks the drafting agent for clarifying questions. Starting again clears the old ones. */
+    async startIdea(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactoryIdeaInput) {
+      const project = await requireProject(companyId, projectId);
+      if (project.archivedAt) throw conflict("This project is archived.");
+      await reconcileJobs(companyId, projectId);
+      await reconcileDocuments(companyId, projectId);
+      const { srd } = await readIdeaRecords(companyId, projectId);
+      requireNotHandedOver(srd);
+      await requireNoRunningIdeaJob(companyId, projectId);
+      const agent = await requireIdeaDrafter(companyId, project, input.agentId);
+      await dispatch({
+        companyId, projectId, kind: "idea_questions", agentId: agent.id, actor,
+        feedback: null,
+        title: `Clarify the idea: ${project.name}`,
+        description: ideaQuestionsTaskDescription({ projectName: project.name, idea: input.idea }),
+        prepare: async (tx) => {
+          const now = new Date();
+          await tx.insert(factoryProjectIntakes).values({
+            companyId, projectId, questionnaireVersion: FACTORY_INTAKE_QUESTIONNAIRE.version, brief: input.idea, questions: null, questionAnswers: {}, updatedByUserId: actor.userId,
+          }).onConflictDoUpdate({
+            target: [factoryProjectIntakes.companyId, factoryProjectIntakes.projectId],
+            set: { brief: input.idea, questions: null, questionAnswers: {}, updatedByUserId: actor.userId, updatedAt: now },
+          });
+        },
+      });
+      return ideaState(companyId, projectId);
+    },
+
+    /** Saves the answers and asks the drafting agent for the SRD. */
+    async answerIdea(companyId: string, projectId: string, actor: FactoryGenerationActor, input: AnswerFactoryIdeaInput) {
+      const project = await requireProject(companyId, projectId);
+      if (project.archivedAt) throw conflict("This project is archived.");
+      await reconcileJobs(companyId, projectId);
+      await reconcileDocuments(companyId, projectId);
+      const { intake, srd } = await readIdeaRecords(companyId, projectId);
+      if (!intake?.brief || !intake.questions) throw conflict("Describe the idea and wait for the questions first.");
+      requireNotHandedOver(srd);
+      await requireNoRunningIdeaJob(companyId, projectId);
+      const answers = pruneFactoryIdeaAnswers(intake.questions, input.answers);
+      await db.update(factoryProjectIntakes).set({ questionAnswers: answers, updatedByUserId: actor.userId, updatedAt: new Date() })
+        .where(eq(factoryProjectIntakes.id, intake.id));
+      await dispatchIdeaSrd(companyId, project, actor, {
+        agentId: input.agentId, feedback: null, current: null, idea: intake.brief, questions: intake.questions, answers,
+      });
+      return ideaState(companyId, projectId);
+    },
+
+    /** Sends the SRD draft back to the drafting agent with the reviewer's changes. */
+    async reviseIdeaSrd(companyId: string, projectId: string, actor: FactoryGenerationActor, input: ReviseFactoryIdeaSrdInput) {
+      const project = await requireProject(companyId, projectId);
+      if (project.archivedAt) throw conflict("This project is archived.");
+      await reconcileJobs(companyId, projectId);
+      await reconcileDocuments(companyId, projectId);
+      const { intake, srd } = await readIdeaRecords(companyId, projectId);
+      if (!intake?.brief || !intake.questions) throw conflict("Describe the idea and answer the questions first.");
+      if (srd?.status === "in_review") throw conflict("The SRD is waiting for approval. Approve it or reject it first.");
+      if (!srd?.body.trim()) throw conflict("There is no SRD draft to revise yet.");
+      await requireNoRunningIdeaJob(companyId, projectId);
+      const currentRequirements = await db.select().from(factoryRequirements)
+        .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
+        .orderBy(asc(factoryRequirements.number));
+      await dispatchIdeaSrd(companyId, project, actor, {
+        agentId: input.agentId,
+        feedback: input.feedback,
+        current: `${srd.body}\n\n### Current requirements\n${formatRequirements(currentRequirements)}`,
+        idea: intake.brief,
+        questions: intake.questions,
+        answers: intake.questionAnswers,
+      });
+      return ideaState(companyId, projectId);
+    },
+
+    /** Starts the handover again, after a failed or cancelled delivery task. */
+    async restartHandover(companyId: string, projectId: string) {
+      await reconcileJobs(companyId, projectId);
+      await reconcileDocuments(companyId, projectId);
+      const { srd } = await readIdeaRecords(companyId, projectId);
+      if (srd?.status !== "approved" || !srd.approvedVersion) throw conflict("Approve the SRD before handing it over.");
+      if (!(await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES))) {
+        throw unprocessable("Add an agent with the PM role to act as the Workflow Automation Manager.", { code: "no_manager_agent" });
+      }
+      const job = await ensureHandover(companyId, projectId, { force: true });
+      if (!job) throw conflict("A delivery task is already running for this project.");
+      return ideaState(companyId, projectId);
+    },
 
     async startIntakeSpec(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactoryIntakeSpecGenerationInput) {
       const project = await requireProject(companyId, projectId);
@@ -635,7 +1136,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     async startTestPlan(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactoryTestPlanGenerationInput) {
       const project = await requireProject(companyId, projectId);
       if (project.archivedAt) throw conflict("This project is archived.");
-      await requireDraftingAgent(companyId, project, input.agentId);
+      const agent = await requireRecordAgent(companyId, project, "test_plan", input.agentId);
       const { spec } = await readSpecState(companyId, projectId);
       if (!spec || spec.baselineVersion === 0 || !spec.approvedBaseline) {
         throw conflict("Approve the specification before generating the test plan.");
@@ -650,7 +1151,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         .where(and(eq(factoryTestCases.companyId, companyId), eq(factoryTestCases.projectId, projectId)))
         .orderBy(asc(factoryTestCases.number));
       return dispatch({
-        companyId, projectId, kind: "test_plan", agentId: input.agentId, actor,
+        companyId, projectId, kind: "test_plan", agentId: agent.id, actor,
         feedback: input.feedback ?? null,
         title: `Write the test plan: ${project.name}`,
         description: testPlanTaskDescription({
@@ -667,15 +1168,13 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     async startDecisions(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactoryDecisionsGenerationInput) {
       const project = await requireProject(companyId, projectId);
       if (project.archivedAt) throw conflict("This project is archived.");
-      await requireDraftingAgent(companyId, project, input.agentId);
+      const agent = await requireRecordAgent(companyId, project, "decisions", input.agentId);
       const { spec } = await readSpecState(companyId, projectId);
       if (!spec || spec.baselineVersion === 0 || !spec.approvedBaseline) {
         throw conflict("Approve the specification before generating decisions.");
       }
-      const [sld] = await db.select({ approvedBody: factoryProjectDocuments.approvedBody }).from(factoryProjectDocuments).where(and(
-        eq(factoryProjectDocuments.companyId, companyId), eq(factoryProjectDocuments.projectId, projectId), eq(factoryProjectDocuments.kind, "sld"),
-      ));
-      if (!sld?.approvedBody) throw conflict("Approve the SLD before generating decisions: they are drawn from its architecture.");
+      const design = await approvedDesignSource(companyId, projectId);
+      if (!design) throw conflict("Approve the SRD or the SLD before generating decisions: they are drawn from the solution design.");
       const [log] = await db.select({ status: factoryDecisionLogs.status }).from(factoryDecisionLogs)
         .where(and(eq(factoryDecisionLogs.companyId, companyId), eq(factoryDecisionLogs.projectId, projectId)));
       if (log?.status === "in_review") throw conflict("The decision log is in review. Wait for the decision before generating a new draft.");
@@ -683,14 +1182,14 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         .where(and(eq(factoryDecisions.companyId, companyId), eq(factoryDecisions.projectId, projectId)))
         .orderBy(asc(factoryDecisions.number));
       return dispatch({
-        companyId, projectId, kind: "decisions", agentId: input.agentId, actor,
+        companyId, projectId, kind: "decisions", agentId: agent.id, actor,
         feedback: input.feedback ?? null,
         title: `Record architecture decisions: ${project.name}`,
         description: decisionsTaskDescription({
           projectName: project.name,
           baseline: spec.approvedBaseline,
           baselineVersion: spec.baselineVersion,
-          sld: sld.approvedBody,
+          sld: design,
           inForce: rows.filter((row) => row.status === "approved"),
           drafts: rows.filter((row) => row.status === "draft"),
           feedback: input.feedback,
@@ -701,15 +1200,15 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     async startSecurityReview(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactorySecurityReviewInput) {
       const project = await requireProject(companyId, projectId);
       if (project.archivedAt) throw conflict("This project is archived.");
-      await requireDraftingAgent(companyId, project, input.agentId);
+      const agent = await requireRecordAgent(companyId, project, "security_review", input.agentId);
       const { spec } = await readSpecState(companyId, projectId);
       if (!spec || spec.baselineVersion === 0 || !spec.approvedBaseline) {
         throw conflict("Approve the specification before running a security review.");
       }
       const docs = await db.select({ kind: factoryProjectDocuments.kind, approvedBody: factoryProjectDocuments.approvedBody }).from(factoryProjectDocuments)
         .where(and(eq(factoryProjectDocuments.companyId, companyId), eq(factoryProjectDocuments.projectId, projectId)));
-      const sld = docs.find((doc) => doc.kind === "sld")?.approvedBody;
-      if (!sld) throw conflict("Approve the SLD before running a security review: the review threat-models its design.");
+      const sld = docs.find((doc) => doc.kind === "sld")?.approvedBody ?? docs.find((doc) => doc.kind === "srd")?.approvedBody;
+      if (!sld) throw conflict("Approve the SRD or the SLD before running a security review: the review threat-models the solution design.");
       const inForce = await db.select().from(factoryDecisions).where(and(
         eq(factoryDecisions.companyId, companyId), eq(factoryDecisions.projectId, projectId), eq(factoryDecisions.status, "approved"),
       )).orderBy(asc(factoryDecisions.number));
@@ -717,7 +1216,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         .where(and(eq(factorySecurityFindings.companyId, companyId), eq(factorySecurityFindings.projectId, projectId)))
         .orderBy(asc(factorySecurityFindings.number));
       return dispatch({
-        companyId, projectId, kind: "security_review", agentId: input.agentId, actor,
+        companyId, projectId, kind: "security_review", agentId: agent.id, actor,
         feedback: input.feedback ?? null,
         title: `Security review: ${project.name}`,
         description: securityReviewTaskDescription({
@@ -736,7 +1235,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     async startDesignBrief(companyId: string, projectId: string, actor: FactoryGenerationActor, input: StartFactoryDesignBriefGenerationInput) {
       const project = await requireProject(companyId, projectId);
       if (project.archivedAt) throw conflict("This project is archived.");
-      await requireDraftingAgent(companyId, project, input.agentId);
+      const agent = await requireRecordAgent(companyId, project, "design_brief", input.agentId);
       const { spec } = await readSpecState(companyId, projectId);
       if (!spec || spec.baselineVersion === 0 || !spec.approvedBaseline) {
         throw conflict("Approve the specification before drafting the design brief.");
@@ -750,7 +1249,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         eq(factoryProjectDocuments.companyId, companyId), eq(factoryProjectDocuments.projectId, projectId), eq(factoryProjectDocuments.kind, "srd"),
       ));
       return dispatch({
-        companyId, projectId, kind: "design_brief", agentId: input.agentId, actor,
+        companyId, projectId, kind: "design_brief", agentId: agent.id, actor,
         feedback: input.feedback ?? null,
         title: `Write the design brief: ${project.name}`,
         description: designBriefTaskDescription({
@@ -791,6 +1290,8 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
 
     async submitDocument(companyId: string, projectId: string, kind: FactoryDocumentKind, actor: FactoryGenerationActor) {
       const project = await requireProject(companyId, projectId);
+      // Import a finished draft first, so the newest text is what gets submitted.
+      await reconcileJobs(companyId, projectId);
       const publications: ActivityPublication[] = [];
       await writeApprovalChange(db, companyId, async (write) => {
         const tx = write as unknown as Tx;
@@ -827,4 +1328,5 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       return readDocuments(companyId, projectId);
     },
   };
+  return service;
 }

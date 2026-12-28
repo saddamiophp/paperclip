@@ -2,6 +2,8 @@ import { sql } from "drizzle-orm";
 import { check, foreignKey, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import type {
   FactoryDocumentKind,
+  FactoryIdeaAnswers,
+  FactoryIdeaQuestion,
   FactoryGenerationKind,
   FactoryIntakeAnswers,
   FactoryRequirementBaselineEntry,
@@ -23,8 +25,12 @@ export const factoryProjectIntakes = pgTable(
     projectId: uuid("project_id").notNull(),
     questionnaireVersion: integer("questionnaire_version").notNull(),
     answers: jsonb("answers").$type<FactoryIntakeAnswers>().notNull().default({}),
-    /** Free-text project brief the drafting agent works from. */
+    /** Free-text project brief (the idea) the drafting agent works from. */
     brief: text("brief"),
+    /** Idea path: the agent's clarifying questions; null until they are drafted. */
+    questions: jsonb("questions").$type<FactoryIdeaQuestion[]>(),
+    /** Idea path: answers to `questions`, by question id. */
+    questionAnswers: jsonb("question_answers").$type<FactoryIdeaAnswers>().notNull().default({}),
     status: text("status").notNull().default("draft"),
     submittedAt: timestamp("submitted_at", { withTimezone: true }),
     submittedByUserId: text("submitted_by_user_id"),
@@ -141,7 +147,7 @@ export const factoryGenerationJobs = pgTable(
       columns: [table.companyId, table.projectId],
       foreignColumns: [projects.companyId, projects.id],
     }).onDelete("cascade"),
-    kindCheck: check("factory_generation_jobs_kind_check", sql`${table.kind} in ('intake_spec', 'sdlc_docs', 'test_plan', 'decisions', 'security_review', 'design_brief')`),
+    kindCheck: check("factory_generation_jobs_kind_check", sql`${table.kind} in ('intake_spec', 'sdlc_docs', 'test_plan', 'decisions', 'security_review', 'design_brief', 'idea_questions', 'idea_srd', 'handover')`),
     statusCheck: check("factory_generation_jobs_status_check", sql`${table.status} in ('running', 'imported', 'failed', 'cancelled')`),
   }),
 );

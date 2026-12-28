@@ -3704,6 +3704,13 @@
       "when": 1797603571096,
       "tag": "0530_factory_releases",
       "breakpoints": true
+    },
+    {
+      "idx": 531,
+      "version": "7",
+      "when": 1798436150397,
+      "tag": "0531_factory_idea_path",
+      "breakpoints": true
     }
   ]
 }

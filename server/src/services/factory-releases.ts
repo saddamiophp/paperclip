@@ -76,6 +76,7 @@ export function factoryReleaseService(db: Db) {
       srdVersion: approvedDoc("srd"),
       sldVersion: approvedDoc("sld"),
       testPlanVersion: tests.plan.baselineVersion,
+      testCaseCount: tests.testCases.length,
       trace: tests.traceability.rows.map((row) => ({ key: row.key, priority: row.priority, status: row.status })),
       security: security.summary,
       decisions: { baselineVersion: decisions.log.baselineVersion, drafts: decisions.summary.drafts },

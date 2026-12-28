@@ -400,8 +400,10 @@ export interface FactoryRequirementBaselineEntry {
  * project brief. sdlc_docs: after the specification is approved, an agent
  * writes the SRD and SLD. Every generation runs as a Paperclip task assigned
  * to the chosen agent; its result is imported as a draft that people review.
+ * idea_questions, idea_srd and handover drive the idea-to-delivery path in
+ * factory-idea.ts.
  */
-export const FACTORY_GENERATION_KINDS = ["intake_spec", "sdlc_docs", "test_plan", "decisions", "security_review", "design_brief"] as const;
+export const FACTORY_GENERATION_KINDS = ["intake_spec", "sdlc_docs", "test_plan", "decisions", "security_review", "design_brief", "idea_questions", "idea_srd", "handover"] as const;
 export type FactoryGenerationKind = (typeof FACTORY_GENERATION_KINDS)[number];
 
 export const FACTORY_GENERATION_STATUSES = ["running", "imported", "failed", "cancelled"] as const;
@@ -410,6 +412,7 @@ export type FactoryGenerationStatus = (typeof FACTORY_GENERATION_STATUSES)[numbe
 /** Issue document keys the drafting agent writes its result to. */
 export const FACTORY_GENERATION_DOCUMENT_KEYS = {
   intake_spec: "factory-intake-spec",
+  idea_questions: "factory-questions",
   srd: "srd",
   sld: "sld",
   test_plan: "test-plan",
@@ -489,6 +492,24 @@ const draftRequirementSchema = z.object({
     .slice(0, 30)),
 });
 
+/** Valid requirements from an agent's raw list; invalid ones are reported in `warnings`. */
+export function parseFactoryDraftRequirements(raw: unknown, warnings: string[]): CreateFactoryRequirementInput[] {
+  const requirements: CreateFactoryRequirementInput[] = [];
+  if (!Array.isArray(raw)) {
+    warnings.push("The draft has no requirements list.");
+    return requirements;
+  }
+  raw.slice(0, MAX_FACTORY_REQUIREMENTS_PER_PROJECT).forEach((item, index) => {
+    const parsed = draftRequirementSchema.safeParse(item);
+    if (parsed.success) requirements.push(parsed.data);
+    else warnings.push(`Ignored requirement ${index + 1}: it has no title.`);
+  });
+  if (raw.length > MAX_FACTORY_REQUIREMENTS_PER_PROJECT) {
+    warnings.push(`Kept the first ${MAX_FACTORY_REQUIREMENTS_PER_PROJECT} requirements.`);
+  }
+  return requirements;
+}
+
 export interface FactoryIntakeSpecDraft {
   answers: FactoryIntakeAnswers;
   requirements: CreateFactoryRequirementInput[];
@@ -496,9 +517,12 @@ export interface FactoryIntakeSpecDraft {
   warnings: string[];
 }
 
+/** A fenced code block with any info string (json, mermaid, …); group 1 is its body. */
+export const FACTORY_FENCED_BLOCK = /```[^\n`]*\n([\s\S]*?)```/g;
+
 /** The last fenced ```json block of a markdown document, or the whole text when it is bare JSON. */
 export function extractFactoryJsonBlock(markdown: string): unknown {
-  const blocks = [...markdown.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)].map((match) => match[1]!);
+  const blocks = [...markdown.matchAll(FACTORY_FENCED_BLOCK)].map((match) => match[1]!);
   const candidates = blocks.length > 0 ? blocks.reverse() : [markdown];
   for (const candidate of candidates) {
     try {
@@ -544,16 +568,6 @@ export function parseFactoryIntakeSpecDraft(
     warnings.push("The draft has no intake answers.");
   }
 
-  const requirements: CreateFactoryRequirementInput[] = [];
-  const rawRequirements = Array.isArray(record.requirements) ? record.requirements : [];
-  if (!Array.isArray(record.requirements)) warnings.push("The draft has no requirements list.");
-  rawRequirements.slice(0, MAX_FACTORY_REQUIREMENTS_PER_PROJECT).forEach((item, index) => {
-    const parsed = draftRequirementSchema.safeParse(item);
-    if (parsed.success) requirements.push(parsed.data);
-    else warnings.push(`Ignored requirement ${index + 1}: it has no title.`);
-  });
-  if (rawRequirements.length > MAX_FACTORY_REQUIREMENTS_PER_PROJECT) {
-    warnings.push(`Kept the first ${MAX_FACTORY_REQUIREMENTS_PER_PROJECT} requirements.`);
-  }
+  const requirements = parseFactoryDraftRequirements(record.requirements, warnings);
   return { answers: pruneFactoryIntakeAnswers(answers, questionnaire), requirements, warnings };
 }

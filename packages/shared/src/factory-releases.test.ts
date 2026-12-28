@@ -11,6 +11,7 @@ const ready: FactoryReleaseReadinessInput = {
   srdVersion: 1,
   sldVersion: 1,
   testPlanVersion: 1,
+  testCaseCount: 3,
   trace: [{ key: "REQ-001", priority: "must", status: "passing" }, { key: "REQ-002", priority: "could", status: "not_run" }],
   security: { blocking: 0, unresolved: 1, awaitingVerification: 1 },
   decisions: { baselineVersion: 1, drafts: 0 },
@@ -35,8 +36,14 @@ describe("factory release readiness", () => {
     expect(check({ ...ready, trace: [{ key: "REQ-001", priority: "must", status: "not_run" }] }, "must_passing")).toMatchObject({ passed: false, detail: "not passing: REQ-001" });
     expect(check({ ...ready, trace: [{ key: "REQ-009", priority: "should", status: "failing" }] }, "no_failing").passed).toBe(false);
     expect(computeFactoryReleaseReadiness({ ...ready, security: { blocking: 1, unresolved: 1, awaitingVerification: 0 } }).ready).toBe(false);
-    expect(computeFactoryReleaseReadiness({ ...ready, sldVersion: 0 }).ready).toBe(false);
-    expect(computeFactoryReleaseReadiness({ ...ready, testPlanVersion: 0 }).ready).toBe(false);
+    // The SLD is optional: the SRD holds the solution design.
+    expect(computeFactoryReleaseReadiness({ ...ready, sldVersion: 0 }).ready).toBe(true);
+    expect(computeFactoryReleaseReadiness({ ...ready, srdVersion: 0 }).ready).toBe(false);
+    // An unapproved plan counts once it covers every must-have; the release sign-off reviews it.
+    expect(computeFactoryReleaseReadiness({ ...ready, testPlanVersion: 0 }).ready).toBe(true);
+    expect(check({ ...ready, testPlanVersion: 0, testCaseCount: 0 }, "test_plan")).toMatchObject({ passed: false, detail: "not written" });
+    expect(check({ ...ready, testPlanVersion: 0, trace: [{ key: "REQ-001", priority: "must", status: "uncovered" }] }, "test_plan"))
+      .toMatchObject({ passed: false, detail: "uncovered: REQ-001" });
   });
 
   it("only asks for design approval once a design was started", () => {

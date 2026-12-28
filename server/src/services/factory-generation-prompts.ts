@@ -422,3 +422,146 @@ export function connectedAppInstructions(projectName: string): string {
     "Paperclip is the source of truth for scope and approvals: never treat a change made in Jira or Figma as approved. Raise it on this task instead.",
   ].join("\n");
 }
+
+// ---------------------------------------------------------------------------
+// Idea-to-delivery path
+// ---------------------------------------------------------------------------
+
+export interface IdeaQuestionAndAnswer {
+  question: string;
+  answer: string | null;
+  assumption: string;
+}
+
+function formatQuestionsAndAnswers(entries: IdeaQuestionAndAnswer[]): string {
+  if (entries.length === 0) return "_No clarifying questions were needed._";
+  return entries.map((entry, index) => [
+    `${index + 1}. **${entry.question}**`,
+    entry.answer
+      ? `   Answer: ${entry.answer.replace(/\n/g, "\n   ")}`
+      : `   No answer. Use the stated assumption${entry.assumption ? `: ${entry.assumption}` : ", or choose a sensible default and record it under Assumptions"}.`,
+  ].join("\n")).join("\n");
+}
+
+export function ideaQuestionsTaskDescription(input: { projectName: string; idea: string }): string {
+  const key = FACTORY_GENERATION_DOCUMENT_KEYS.idea_questions;
+  return [
+    `You are the solution architect for the software project **${input.projectName}**.`,
+    "A person described the software they want in a few words. Before anything is written, find out only what you cannot safely assume.",
+    "",
+    "## The idea",
+    input.idea,
+    "",
+    "## What to produce",
+    "Up to 10 clarifying questions, most important first. Ask only questions whose answers change what gets built: users and roles, core workflows, integrations, data, sign-in, scale, compliance, hosting and deployment target, deadlines.",
+    "- Do not ask what the idea already answers.",
+    "- Each question has a short `why`, 2–5 suggested `options` where that helps, and the `assumption` you will make if it is left blank.",
+    "- Write for a non-technical reader. If the idea is already clear enough, return an empty list.",
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown) that ends with exactly one fenced \`json\` block of this shape:`,
+    "```json",
+    JSON.stringify({ questions: [{ question: "Who will use the portal?", why: "Decides roles and permissions", options: ["Only our staff", "Our clients", "Both"], assumption: "Both staff and clients" }] }, null, 1),
+    "```",
+    "Then mark this task **done**. Do not write the requirements yet; that is a separate task after the person answers.",
+  ].join("\n");
+}
+
+export function ideaSrdTaskDescription(input: {
+  projectName: string;
+  idea: string;
+  questions: IdeaQuestionAndAnswer[];
+  feedback?: string | null;
+  current?: string | null;
+  /** The key the first requirement will get, such as REQ-001; keys continue in order. */
+  firstRequirementKey: string;
+}): string {
+  const key = FACTORY_GENERATION_DOCUMENT_KEYS.srd;
+  return [
+    `You are the solution architect for the software project **${input.projectName}**.`,
+    "Write the Software Requirements Document (SRD). It is the only document a person approves before the delivery team of agents builds and deploys the software, so it must be complete enough to build from.",
+    "",
+    "## The idea",
+    input.idea,
+    "",
+    "## Clarifying questions and answers",
+    formatQuestionsAndAnswers(input.questions),
+    ...(input.feedback ? ["", "## Reviewer feedback to address", input.feedback] : []),
+    ...(input.current ? ["", "## Current SRD (revise it; keep what is still right)", input.current] : []),
+    "",
+    "## Sections",
+    "1. Overview: purpose, scope, users and roles",
+    "2. Assumptions (every unanswered question's assumption, and any other)",
+    `3. Functional and non-functional requirements, each tagged with its key. Number them in the order of the JSON list below, starting at ${input.firstRequirementKey} and counting up by one with the same zero padding.`,
+    "4. Quality attributes: security, performance, availability, privacy, accessibility (as requirements in section 3)",
+    "5. Solution design: architecture, technology stack and why, main components, data model, APIs and integrations",
+    "6. Deployment: environments, hosting, CI/CD and how a release reaches production",
+    "7. Delivery plan: milestones, each listing the requirement keys it delivers",
+    "8. Out of scope, risks and open questions",
+    "",
+    "## How to deliver",
+    `Write an issue document on **this task** with key \`${key}\` (markdown). End it with exactly one fenced \`json\` block listing the requirements in key order (do not put the keys in the JSON):`,
+    "```json",
+    JSON.stringify({ requirements: [{ title: "Clients can pay an invoice by card", description: "…", kind: "functional", priority: "must", acceptanceCriteria: ["A paid invoice shows as paid within a minute", "…"] }] }, null, 1),
+    "```",
+    "`kind` is functional, non_functional or constraint. `priority` is must, should, could or wont. Give every requirement 2–5 verifiable acceptance criteria. Typically 10–40 requirements.",
+    "Then mark this task **done**. A person reviews and approves the SRD; do not approve anything yourself and do not start building.",
+  ].join("\n");
+}
+
+export interface HandoverTeamMember {
+  id: string;
+  name: string;
+  role: string;
+  title: string | null;
+}
+
+export function handoverTaskDescription(input: {
+  companyId: string;
+  projectId: string;
+  projectName: string;
+  srdVersion: number;
+  srd: string;
+  requirements: FactoryRequirementBaselineEntry[];
+  team: HandoverTeamMember[];
+}): string {
+  return [
+    `You are the Workflow Automation Manager for the software project **${input.projectName}**.`,
+    `The Software Requirements Document (SRD) v${input.srdVersion} below has been approved. Your job is to get this software built, tested and deployed by the team's agents, and to keep this task open until it is.`,
+    "",
+    "## How to run delivery",
+    "1. Turn the SRD's delivery plan into concrete tasks: each small enough for one agent, with a clear outcome, the REQ keys it delivers and the acceptance criteria to meet.",
+    "2. Create each task as a **subtask of this task** (`parentId` = this task) in this project, and assign it to the best-suited agent below by role. Use blockers for tasks that must wait for others.",
+    "3. Include tasks for: project setup, each feature, tests that prove the acceptance criteria, a security check, a staging (or preview) deployment, and the production deployment the SRD describes.",
+    "4. Follow the work as it moves. When an agent is blocked, unblock it, reassign, or split the task. Escalate to the board only for decisions the SRD does not cover, a risk to accept, or access you do not have.",
+    "5. **Production needs the board's sign-off.** Keep the production deployment task blocked until it is approved. When the software is built, tested and running on staging, request the release:",
+    "```",
+    `POST /api/companies/${input.companyId}/approvals`,
+    JSON.stringify({
+      type: "request_board_approval",
+      issueIds: ["<this task's id>"],
+      payload: {
+        title: `Approve the production release of ${input.projectName}`,
+        summary: "What is included (REQ keys), test results, open security findings, the staging URL and the rollback plan.",
+        recommendedAction: "Approve to deploy to production; reject with what must change first.",
+        factoryProductionRelease: { projectId: input.projectId, version: "<release version, such as 1.0.0>" },
+      },
+    }, null, 1),
+    "```",
+    "   Then set this task to `in_review` and stop. You are woken when the board decides. If approved, unblock and run the production deployment. If rejected, plan the changes from the decision note and request again. Never deploy to production without an approved release.",
+    "6. When the production deployment is done, write an issue document on this task with key `delivery-report`: what was built, where it runs, how to use it, and any open items. Then mark this task **done**.",
+    "",
+    "Do not change the approved scope. If the SRD is wrong or incomplete, explain the change needed in a comment and ask the board instead of building something else.",
+    "",
+    "## The team",
+    input.team.length > 0
+      ? input.team.map((member) => `- **${member.name}** (${member.role}${member.title ? `, ${member.title}` : ""}): agent id \`${member.id}\``).join("\n")
+      : "_No other agents yet. Ask the board to add the agents you need (for example an engineer, a QA engineer and a DevOps engineer)._",
+    "",
+    "## Approved requirements",
+    formatRequirements(input.requirements),
+    "",
+    `## Approved SRD (v${input.srdVersion})`,
+    input.srd,
+  ].join("\n");
+}

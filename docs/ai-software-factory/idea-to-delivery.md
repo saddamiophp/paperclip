@@ -1,0 +1,43 @@
+# Idea to delivery
+
+A project goes from an idea to deployed software with three human steps: describe the idea, answer a few questions, and approve one Software Requirements Document (SRD). Agents do the rest.
+
+## Flow
+
+| Stage | Who acts | What happens |
+| --- | --- | --- |
+| `idea` | Person | Types the idea on the project page. |
+| `questions_drafting` | Drafting agent | Gets an `idea_questions` task and writes up to 10 clarifying questions to the `factory-questions` issue document. Each question has suggested options and the assumption the agent will make if it is left blank. |
+| `answering` | Person | Answers what they can. A blank answer uses the stated assumption. |
+| `srd_drafting` | Drafting agent | Gets an `idea_srd` task and writes the `srd` document. The solution design and deployment are SRD sections, and the document ends with a requirements JSON block. |
+| `srd_review` | Person | Approves the SRD, or asks for changes. Changes go back to the agent along with the current draft. |
+| `srd_in_approval` | Board | The SRD has a pending `request_board_approval`. "Approve and hand over" opens the approval and approves it in one click. |
+| `handing_over` → `building` | Workflow Automation Manager | Gets a `handover` task with the approved SRD, the requirements and the team list. It creates subtasks for the team, assigns them by role and keeps its task open until the software is deployed. |
+| `building` (release) | Board | When the software runs on staging, the manager opens a `request_board_approval` linked to its delivery task (payload marker `factoryProductionRelease`) and sets the task to `in_review`. The project page shows the request with Approve and Reject buttons. Nothing is deployed to production before approval. |
+| `delivered` | Workflow Automation Manager | Deploys to production, writes a `delivery-report` document and marks its task done. |
+
+The server derives the stage from the records (`GET /companies/:companyId/projects/:projectId/factory/idea`). No stage is stored separately.
+
+## Rules
+
+- **One approval.** Approving the SRD also makes its requirements the approved baseline (`factory_spec.approved` with `via: "srd"`). The test plan, decisions and security records therefore trace to the same REQ keys. Agents never approve.
+- **Stable keys.** The SRD prompt names the first key (for example REQ-004), so the SRD text and the imported keys match. Keys are never reused across drafts.
+- **The SRD stands in for the SLD.** Handoff, decisions and security reviews accept an approved SRD when no SLD is approved.
+- **One handover per approval.** Reading the page starts the handover once the SRD is approved. If the delivery task fails or is cancelled, a person restarts it (`POST …/factory/idea/handover`).
+- **Agents are picked by role.** The drafter is the first active agent with role `cto`, then `pm`, `researcher`, `ceo` or `general`. The manager is the first with role `pm`, then `ceo`, `cto` or `general`. Paused agents are skipped. An `agentId` in the request overrides the pick.
+- **Two human gates.** The SRD approval starts delivery; the production release approval lets it ship.
+- **Records start on their own.** Approving the SRD also starts the test plan (QA role, falling back to engineer, then cto) and the security review (security role, falling back to cto, engineer or devops), once per approval. Design (designer role) and decisions (cto role) start on demand. No record asks you to choose an agent.
+- **No separate test plan approval.** The release check "Test plan covers every must-have requirement" passes with an approved plan, or with a written plan that covers every must-have. The checks that every must-have passes its tests and nothing fails still apply. The production release card shows these checks live, so the release sign-off is where the tests are reviewed. Submitting the plan for its own approval is still possible, for stricter QA.
+- **Delivery records are optional.** Tests, Security and Release (plus the optional Design and Decisions) sit under "Delivery records" on the project page. They show what agents report as they deliver. Nothing in the flow waits on them. The hand-built Workflow tab was removed, because the manager plans the work. Release readiness requires the SRD, not an SLD.
+
+## API
+
+| Method | Path (under `/companies/:companyId/projects/:projectId/factory`) | Body |
+| --- | --- | --- |
+| GET | `/idea` | |
+| POST | `/idea` | `{ idea, agentId? }` |
+| POST | `/idea/answers` | `{ answers: { q1: "…" }, agentId? }` |
+| POST | `/idea/srd/revise` | `{ feedback, agentId? }` |
+| POST | `/idea/handover` | |
+
+Approving uses the existing `POST …/factory/documents/srd/submit` and then `POST /approvals/:id/approve`.

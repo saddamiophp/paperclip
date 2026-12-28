@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import {
+  MAX_FACTORY_IDEA_QUESTIONS,
+  answerFactoryIdeaSchema,
+  parseFactoryIdeaQuestions,
+  parseFactoryIdeaSrd,
+  pruneFactoryIdeaAnswers,
+  startFactoryIdeaSchema,
+} from "./factory-idea.js";
+
+describe("parseFactoryIdeaQuestions", () => {
+  it("assigns its own ids and keeps options and assumptions", () => {
+    const markdown = [
+      "Some notes.",
+      "```json",
+      JSON.stringify({ questions: [
+        { id: "auth", question: "How do users sign in?", why: "Drives the auth design", options: ["Email", "SSO", 3], assumption: "Email and password" },
+        { question: "Which currencies?" },
+      ] }),
+      "```",
+    ].join("\n");
+    const { questions, warnings } = parseFactoryIdeaQuestions(markdown);
+    expect(warnings).toEqual([]);
+    expect(questions).toEqual([
+      { id: "q1", question: "How do users sign in?", why: "Drives the auth design", options: ["Email", "SSO"], assumption: "Email and password" },
+      { id: "q2", question: "Which currencies?", why: "", options: [], assumption: "" },
+    ]);
+  });
+
+  it("accepts a bare array and drops questions without text", () => {
+    const { questions, warnings } = parseFactoryIdeaQuestions("```json\n[{\"question\":\"Mobile too?\"},{\"why\":\"x\"}]\n```");
+    expect(questions.map((question) => question.id)).toEqual(["q1"]);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("caps the number of questions", () => {
+    const list = Array.from({ length: MAX_FACTORY_IDEA_QUESTIONS + 3 }, (_, index) => ({ question: `Question ${index}?` }));
+    const { questions, warnings } = parseFactoryIdeaQuestions(`\`\`\`json\n${JSON.stringify(list)}\n\`\`\``);
+    expect(questions).toHaveLength(MAX_FACTORY_IDEA_QUESTIONS);
+    expect(warnings[0]).toMatch(/first 12/);
+  });
+
+  it("fails without a questions list", () => {
+    expect(() => parseFactoryIdeaQuestions("no json here")).toThrow();
+    expect(() => parseFactoryIdeaQuestions("```json\n{\"other\":1}\n```")).toThrow(/questions list/);
+  });
+});
+
+describe("parseFactoryIdeaSrd", () => {
+  it("splits the requirements block out of the readable SRD", () => {
+    const markdown = [
+      "# SRD",
+      "## Solution design",
+      "```mermaid",
+      "graph TD; A-->B",
+      "```",
+      "Closing text.",
+      "```json",
+      JSON.stringify({ requirements: [{ title: "Sign in", kind: "functional", priority: "must", acceptanceCriteria: ["Works"] }, { description: "no title" }] }),
+      "```",
+    ].join("\n");
+    const draft = parseFactoryIdeaSrd(markdown);
+    expect(draft.requirements).toEqual([{ title: "Sign in", description: "", kind: "functional", priority: "must", acceptanceCriteria: ["Works"] }]);
+    expect(draft.warnings).toHaveLength(1);
+    expect(draft.body).toContain("```mermaid");
+    expect(draft.body).toContain("Closing text.");
+    expect(draft.body).not.toContain("requirements");
+  });
+
+  it("keeps the whole SRD when the JSON block is missing or broken", () => {
+    const draft = parseFactoryIdeaSrd("# SRD\n```json\n{broken\n```");
+    expect(draft.requirements).toEqual([]);
+    expect(draft.body).toContain("{broken");
+    expect(draft.warnings[0]).toMatch(/no readable requirements/);
+  });
+});
+
+describe("idea inputs", () => {
+  it("prunes answers to known, non-blank questions", () => {
+    const questions = [{ id: "q1", question: "A?", why: "", options: [], assumption: "" }, { id: "q2", question: "B?", why: "", options: [], assumption: "" }];
+    expect(pruneFactoryIdeaAnswers(questions, { q1: "  yes ", q2: "   ", q9: "stray" })).toEqual({ q1: "yes" });
+  });
+
+  it("validates the idea and answers payloads", () => {
+    expect(startFactoryIdeaSchema.safeParse({ idea: "too short" }).success).toBe(false);
+    expect(startFactoryIdeaSchema.safeParse({ idea: "An invoice portal where clients pay their invoices online." }).success).toBe(true);
+    expect(answerFactoryIdeaSchema.safeParse({ answers: { q1: "x" }, extra: true }).success).toBe(false);
+  });
+});

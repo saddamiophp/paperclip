@@ -68,9 +68,8 @@ export function FactoryProjectWorkflowPanel({ companyId, projectId }: { companyI
   }
 
   const checklist = [
-    { label: "Specification approved", done: handoff.baselineVersion > 0, detail: handoff.baselineVersion > 0 ? `baseline v${handoff.baselineVersion}` : null },
-    { label: "SRD approved", done: handoff.srdVersion > 0, detail: handoff.srdVersion > 0 ? `v${handoff.srdVersion}` : null },
-    { label: "SLD approved", done: handoff.sldVersion > 0, detail: handoff.sldVersion > 0 ? `v${handoff.sldVersion}` : null },
+    // One SRD approval covers the requirements and the solution design.
+    { label: "SRD approved", done: handoff.srdVersion > 0, detail: handoff.srdVersion > 0 ? `v${handoff.srdVersion}${handoff.baselineVersion > 0 ? ` · requirements v${handoff.baselineVersion}` : ""}` : null },
     { label: "Decisions approved", done: handoff.decisionsVersion > 0, detail: handoff.decisionsVersion > 0 ? `v${handoff.decisionsVersion}` : "optional" },
     { label: "No critical/high security findings", done: handoff.securityBlocking === 0, detail: handoff.securityBlocking > 0 ? `${handoff.securityBlocking} open · advisory` : "advisory" },
     { label: "Design approved", done: handoff.designVersion > 0, detail: handoff.designVersion > 0 ? `v${handoff.designVersion}` : "optional" },
@@ -85,7 +84,7 @@ export function FactoryProjectWorkflowPanel({ companyId, projectId }: { companyI
           <StatusBadge status={handoff.ready ? "approved" : "draft"} label={handoff.ready ? "ready" : "waiting for approvals"} />
         </div>
         <p className="mt-1 text-xs text-muted-foreground">
-          The workflow runs only with an approved pack. Each agent step gets the approved SRD, SLD and requirements attached to its task, plus the architecture decisions in force and the approved test plan when there are some; agents report test results back to the Tests tab.
+          The workflow runs only with an approved pack. Each agent step gets the approved SRD and requirements attached to its task, plus the architecture decisions in force and the approved test plan when there are some; agents report test results back to the Tests tab.
         </p>
         <ul className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {checklist.map((item) => (

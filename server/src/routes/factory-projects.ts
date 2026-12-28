@@ -3,6 +3,9 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   FACTORY_DOCUMENT_KINDS,
+  answerFactoryIdeaSchema,
+  reviseFactoryIdeaSrdSchema,
+  startFactoryIdeaSchema,
   addFactoryDesignArtifactVersionSchema,
   addFactorySecurityEvidenceSchema,
   createFactoryDesignArtifactSchema,
@@ -136,6 +139,33 @@ export function factoryProjectRoutes(db: Db) {
   });
 
   // AI drafting ----------------------------------------------------------
+
+  // Idea to delivery ------------------------------------------------------
+
+  router.get("/companies/:companyId/projects/:projectId/factory/idea", async (req, res) => {
+    const { companyId, projectId } = await readableProject(req);
+    res.json(await generation.ideaState(companyId, projectId));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea", validate(startFactoryIdeaSchema), async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.startIdea(companyId, projectId, boardActor(req), req.body));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/answers", validate(answerFactoryIdeaSchema), async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.answerIdea(companyId, projectId, boardActor(req), req.body));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/srd/revise", validate(reviseFactoryIdeaSrdSchema), async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.reviseIdeaSrd(companyId, projectId, boardActor(req), req.body));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/handover", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.restartHandover(companyId, projectId));
+  });
 
   router.get("/companies/:companyId/projects/:projectId/factory/generation", async (req, res) => {
     const { companyId, projectId } = await readableProject(req);

@@ -72,6 +72,35 @@ function baselineEntry(row: typeof factoryRequirements.$inferSelect): FactoryReq
   };
 }
 
+/**
+ * Makes the project's current requirements its next approved baseline. The
+ * caller holds the decided approval that authorizes it: a spec approval, or an
+ * SRD approval on the idea path.
+ */
+export async function applyFactoryRequirementBaseline(
+  tx: Tx,
+  spec: { id: string; baselineVersion: number },
+  companyId: string,
+  projectId: string,
+  fields: { now: Date; reviewNote: string | null },
+) {
+  const rows = await tx.select().from(factoryRequirements)
+    .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
+    .orderBy(asc(factoryRequirements.number));
+  await tx.update(factoryRequirements).set({ status: "approved", updatedAt: fields.now })
+    .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)));
+  const baselineVersion = spec.baselineVersion + 1;
+  await tx.update(factoryProjectSpecs).set({
+    status: "approved",
+    baselineVersion,
+    approvedBaseline: rows.map(baselineEntry),
+    approvedAt: fields.now,
+    reviewNote: fields.reviewNote,
+    updatedAt: fields.now,
+  }).where(eq(factoryProjectSpecs.id, spec.id));
+  return { baselineVersion, requirementCount: rows.length };
+}
+
 export function factoryProjectService(db: Db) {
   async function requireProject(runner: Db | Tx, companyId: string, projectId: string) {
     const [project] = await runner.select({ id: projects.id, name: projects.name, archivedAt: projects.archivedAt })
@@ -106,23 +135,10 @@ export function factoryProjectService(db: Db) {
       const now = new Date();
       const system = { actorType: "system" as const, actorId: "factory-spec", responsibleUserIdOverride: approval.decidedByUserId };
       if (approval.status === "approved") {
-        const rows = await tx.select().from(factoryRequirements)
-          .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
-          .orderBy(asc(factoryRequirements.number));
-        await tx.update(factoryRequirements).set({ status: "approved", updatedAt: now })
-          .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)));
-        const baselineVersion = spec.baselineVersion + 1;
-        await tx.update(factoryProjectSpecs).set({
-          status: "approved",
-          baselineVersion,
-          approvedBaseline: rows.map(baselineEntry),
-          approvedAt: now,
-          reviewNote: approval.decisionNote,
-          updatedAt: now,
-        }).where(eq(factoryProjectSpecs.id, spec.id));
+        const { baselineVersion, requirementCount } = await applyFactoryRequirementBaseline(tx, spec, companyId, projectId, { now, reviewNote: approval.decisionNote });
         await logActivity(tx as unknown as Db, {
           companyId, ...system, action: "factory_spec.approved", entityType: "project", entityId: projectId,
-          details: { approvalId: spec.approvalId, baselineVersion, requirementCount: rows.length },
+          details: { approvalId: spec.approvalId, baselineVersion, requirementCount },
         }, publications);
       } else {
         const status: FactorySpecStatus = approval.status === "cancelled" ? "draft" : "changes_requested";
@@ -412,6 +428,15 @@ export function factoryProjectService(db: Db) {
       const runningJobs = await db.select({ projectId: factoryGenerationJobs.projectId, kind: factoryGenerationJobs.kind })
         .from(factoryGenerationJobs)
         .where(and(eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.status, "running")));
+      // The latest handover per project: the idea path's delivery state.
+      const handovers = await db.selectDistinctOn([factoryGenerationJobs.projectId], {
+        projectId: factoryGenerationJobs.projectId, status: factoryGenerationJobs.status,
+      }).from(factoryGenerationJobs)
+        .where(and(eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.kind, "handover")))
+        .orderBy(factoryGenerationJobs.projectId, desc(factoryGenerationJobs.createdAt));
+      // Production releases the Workflow Automation Manager is waiting on.
+      const releaseRequests = await db.select({ projectId: sql<string>`${approvals.payload}->'factoryProductionRelease'->>'projectId'` }).from(approvals)
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), sql`${approvals.payload} ? 'factoryProductionRelease'`));
       const testSummaries = await testing.summaries(companyId, projectRows.map((project) => project.id));
       const decisionSummaries = await decisionLogs.summaries(companyId, projectRows.map((project) => project.id));
       const securitySummaries = await security.summaries(companyId, projectRows.map((project) => project.id));
@@ -426,6 +451,12 @@ export function factoryProjectService(db: Db) {
         return {
           ...project,
           intake: { status: intake?.status ?? "not_started", progress: factoryIntakeProgress(intake?.answers ?? {}) },
+          idea: {
+            described: Boolean(intake?.brief),
+            questionCount: intake?.questions ? intake.questions.length : null,
+            handover: handovers.find((row) => row.projectId === project.id)?.status ?? null,
+            releasePending: releaseRequests.some((row) => row.projectId === project.id),
+          },
           spec: {
             status: spec?.status ?? "draft",
             baselineVersion: spec?.baselineVersion ?? 0,
@@ -461,13 +492,13 @@ export function factoryProjectService(db: Db) {
       const pendingApprovals = await db.select({
         id: approvals.id,
         title: sql<string | null>`${approvals.payload}->>'title'`,
-        kind: sql<string>`case when ${approvals.payload} ? 'factorySpec' then 'specification' when ${approvals.payload} ? 'factoryDocument' then 'document' when ${approvals.payload} ? 'factoryTestPlan' then 'test_plan' when ${approvals.payload} ? 'factoryDecisions' then 'decisions' when ${approvals.payload} ? 'factorySecurityRisk' then 'security_risk' when ${approvals.payload} ? 'factoryDesign' then 'design' when ${approvals.payload} ? 'factoryRelease' then 'release' else 'workflow' end`,
+        kind: sql<string>`case when ${approvals.payload} ? 'factorySpec' then 'specification' when ${approvals.payload} ? 'factoryDocument' then 'document' when ${approvals.payload} ? 'factoryTestPlan' then 'test_plan' when ${approvals.payload} ? 'factoryDecisions' then 'decisions' when ${approvals.payload} ? 'factorySecurityRisk' then 'security_risk' when ${approvals.payload} ? 'factoryDesign' then 'design' when ${approvals.payload} ? 'factoryRelease' then 'release' when ${approvals.payload} ? 'factoryProductionRelease' then 'production_release' else 'workflow' end`,
         createdAt: approvals.createdAt,
       }).from(approvals)
         .where(and(
           eq(approvals.companyId, companyId),
           eq(approvals.status, "pending"),
-          sql`(${approvals.payload} ? 'factorySpec' or ${approvals.payload} ? 'factoryDocument' or ${approvals.payload} ? 'factoryTestPlan' or ${approvals.payload} ? 'factoryDecisions' or ${approvals.payload} ? 'factorySecurityRisk' or ${approvals.payload} ? 'factoryDesign' or ${approvals.payload} ? 'factoryRelease' or ${approvals.payload} ? 'factoryWorkflow')`,
+          sql`(${approvals.payload} ? 'factorySpec' or ${approvals.payload} ? 'factoryDocument' or ${approvals.payload} ? 'factoryTestPlan' or ${approvals.payload} ? 'factoryDecisions' or ${approvals.payload} ? 'factorySecurityRisk' or ${approvals.payload} ? 'factoryDesign' or ${approvals.payload} ? 'factoryRelease' or ${approvals.payload} ? 'factoryProductionRelease' or ${approvals.payload} ? 'factoryWorkflow')`,
         ))
         .orderBy(desc(approvals.createdAt))
         .limit(20);
