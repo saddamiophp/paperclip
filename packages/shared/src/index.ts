@@ -3231,6 +3231,7 @@ export * from "./headless/index.js";
 export * from "./factory-workflow-executions.js";
 export * from "./factory-projects.js";
 export * from "./factory-idea.js";
+export * from "./factory-delivery-workflow.js";
 export * from "./factory-workflow-templates.js";
 export * from "./factory-testing.js";
 export * from "./factory-decisions.js";

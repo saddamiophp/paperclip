@@ -10,12 +10,13 @@ import { costsApi } from "../../api/costs";
 import { factoryProjectsApi, type FactoryGenerationJob, type FactoryIdeaState } from "../../api/factory-projects";
 import { cn, formatCents, projectUrl } from "../../lib/utils";
 import { MarkdownBody } from "../MarkdownBody";
+import { DeliveryRun, DeliveryWorkflowReview } from "./FactoryDeliveryWorkflow";
 import { FactorySrdVersions } from "./FactorySrdVersions";
 import { FactoryWorkspaceSetup } from "./FactoryWorkspaceSetup";
 
 const POLL_MS = 5_000;
 /** Stages where an agent or an approval is moving the project, so the page refreshes itself. */
-const LIVE_STAGES: ReadonlySet<FactoryIdeaStage> = new Set(["questions_drafting", "srd_drafting", "srd_in_approval", "handing_over", "building"]);
+const LIVE_STAGES: ReadonlySet<FactoryIdeaStage> = new Set(["questions_drafting", "srd_drafting", "srd_in_approval", "handing_over", "workflow_drafting", "building"]);
 
 const STEPS = [
   { label: "Idea", hint: "Describe it" },
@@ -483,13 +484,25 @@ function Lessons({ state, busy, onRestart, onDecide }: {
   );
 }
 
-function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLessons, onDecide, onState }: {
+function deliveryHeading(state: FactoryIdeaState) {
+  const manager = state.jobs.handover?.agentName ?? state.agents.manager?.name ?? "The manager";
+  switch (state.stage) {
+    case "delivered": return "Delivered";
+    case "workflow_drafting": return `${manager} is planning delivery`;
+    case "workflow_review": return "Review the delivery workflow";
+    case "building": return state.deliveryWorkflow ? "Delivery is running" : `${manager} is delivering`;
+    default: return "Handing over";
+  }
+}
+
+function Delivery({ companyId, projectId, state, busy, onRestart, onStartDelivery, onRestartLessons, onDecide, onState }: {
   companyId: string;
   projectId: string;
   onState: (next: FactoryIdeaState) => void;
   state: FactoryIdeaState;
   busy: boolean;
-  onRestart: () => void;
+  onRestart: (feedback?: string) => void;
+  onStartDelivery: () => void;
   onRestartLessons: () => void;
   onDecide: (approvalId: string, decision: "approve" | "reject", note: string) => void;
 }) {
@@ -497,12 +510,13 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
   const tasks = state.delivery?.tasks ?? {};
   const done = tasks.done ?? 0;
   const restartable = state.stage === "handing_over" && (handover?.status === "failed" || handover?.status === "cancelled");
+  const workflowMode = Boolean(state.deliveryWorkflow) || handover?.kind === "delivery_workflow";
   return (
     <div className="space-y-3">
       <div>
         <h2 className="flex items-center gap-1.5 text-sm font-semibold">
           <Rocket className="h-4 w-4" />
-          {state.stage === "delivered" ? "Delivered" : state.stage === "building" ? `${handover?.agentName ?? "The manager"} is delivering` : "Handing over"}
+          {deliveryHeading(state)}
         </h2>
         <p className="text-xs text-muted-foreground">
           SRD v{state.srd.approvedVersion} is approved with {state.baselineVersion > 0 ? `requirement baseline v${state.baselineVersion}` : "no requirement baseline"}.
@@ -512,7 +526,22 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
       <FactoryWorkspaceSetup companyId={companyId} projectId={projectId} state={state} onSaved={onState} />
       {state.stage === "handing_over" && !state.agents.manager ? <MissingAgent role="PM" purpose="act as the Workflow Automation Manager" /> : null}
       {state.stage === "handing_over" && state.agents.manager && state.workspace && !restartable ? <Working text={`Handing over to ${state.agents.manager.name}…`} job={handover} /> : null}
-      <FailedJob job={restartable ? handover : null} what="delivery task" />
+      {state.stage === "workflow_drafting" ? <Working text={`${handover?.agentName ?? "The manager"} is turning the SRD into a delivery workflow…`} job={handover} /> : null}
+      <FailedJob job={restartable ? handover : null} what={workflowMode ? "delivery workflow draft" : "delivery task"} />
+      {state.stage === "workflow_review" && state.deliveryWorkflow ? (
+        <>
+          <Warnings job={handover} />
+          <DeliveryWorkflowReview
+            key={`${state.deliveryWorkflow.workflowId}-${state.deliveryWorkflow.version}`}
+            projectId={projectId}
+            workflow={state.deliveryWorkflow}
+            busy={busy}
+            onStart={onStartDelivery}
+            onRedraft={(feedback) => onRestart(feedback)}
+          />
+        </>
+      ) : null}
+      {state.stage === "building" || state.stage === "delivered" ? <DeliveryRun projectId={projectId} state={state} busy={busy} onDecide={onDecide} /> : null}
       {state.releaseApproval ? (
         <ReleaseDecision
           key={state.releaseApproval.id}
@@ -525,7 +554,7 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
       ) : null}
       <HireRequests requests={state.hireRequests} busy={busy} onDecide={onDecide} />
       <Lessons state={state} busy={busy} onRestart={onRestartLessons} onDecide={onDecide} />
-      {state.delivery ? (
+      {state.delivery && !workflowMode ? (
         <div className="rounded-xl border border-border px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-sm">
@@ -547,7 +576,7 @@ function Delivery({ companyId, projectId, state, busy, onRestart, onRestartLesso
       ) : null}
       {restartable ? (
         <div className="flex justify-end">
-          <Button onClick={onRestart} disabled={busy || !state.agents.manager}>Hand over again</Button>
+          <Button onClick={() => onRestart()} disabled={busy || !state.agents.manager}>{workflowMode ? "Draft the workflow again" : "Hand over again"}</Button>
         </div>
       ) : null}
       <SrdDocument state={state} open={false} />
@@ -653,13 +682,14 @@ export function FactoryIdeaFlow({ companyId, projectId, onProjectName }: { compa
             })}
           />
         ) : null}
-        {stage === "handing_over" || stage === "building" || stage === "delivered" ? (
+        {stage === "handing_over" || stage === "workflow_drafting" || stage === "workflow_review" || stage === "building" || stage === "delivered" ? (
           <Delivery
             companyId={companyId}
             projectId={projectId}
             state={state}
             busy={busy}
-            onRestart={() => run(() => factoryProjectsApi.restartHandover(companyId, projectId))}
+            onRestart={(feedback) => run(() => factoryProjectsApi.restartHandover(companyId, projectId, feedback))}
+            onStartDelivery={() => run(() => factoryProjectsApi.startDelivery(companyId, projectId))}
             onRestartLessons={() => run(() => factoryProjectsApi.restartRetrospective(companyId, projectId))}
             onState={setState}
             onDecide={(approvalId, decision, note) => run(async () => {

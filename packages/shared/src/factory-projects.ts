@@ -403,7 +403,7 @@ export interface FactoryRequirementBaselineEntry {
  * idea_questions, idea_srd and handover drive the idea-to-delivery path in
  * factory-idea.ts.
  */
-export const FACTORY_GENERATION_KINDS = ["intake_spec", "sdlc_docs", "test_plan", "decisions", "security_review", "design_brief", "idea_questions", "idea_srd", "handover", "retrospective"] as const;
+export const FACTORY_GENERATION_KINDS = ["intake_spec", "sdlc_docs", "test_plan", "decisions", "security_review", "design_brief", "idea_questions", "idea_srd", "handover", "retrospective", "delivery_workflow"] as const;
 export type FactoryGenerationKind = (typeof FACTORY_GENERATION_KINDS)[number];
 
 export const FACTORY_GENERATION_STATUSES = ["running", "imported", "failed", "cancelled"] as const;

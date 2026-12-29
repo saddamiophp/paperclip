@@ -14,6 +14,8 @@ import {
   factoryRequirements,
   factoryTestCases,
   factoryTestPlans,
+  factoryWorkflowExecutions,
+  factoryWorkflows,
   issueApprovals,
   issues,
   projectAccessMembers,
@@ -29,6 +31,8 @@ import {
   FACTORY_LEARNING_APPROVAL_MARKER,
   FACTORY_RECORD_AGENT_ROLES,
   FACTORY_RETROSPECTIVE_DOCUMENT_KEY,
+  FACTORY_DELIVERY_WORKFLOW_DOCUMENT_KEY,
+  parseFactoryDeliveryWorkflow,
   parseFactoryIdeaQuestions,
   parseFactoryRetrospective,
   parseFactoryIdeaSrd,
@@ -67,7 +71,13 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { documentService } from "./documents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueService } from "./issues.js";
-import { decisionsTaskDescription, describeWorkspace, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, handoverTaskDescription, ideaQuestionsTaskDescription, ideaSrdTaskDescription, retrospectiveTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
+import { logger } from "../middleware/logger.js";
+import { prepareFactoryDeliveryWorkflow, readFactoryDeliveryWorkflow, saveFactoryDeliveryWorkflow } from "./factory-delivery-workflow.js";
+import { factoryWorkflowExecutionService } from "./factory-workflow-executions.js";
+import { readFactoryWorkflowDeliveryIssueId } from "./factory-workflow-engine.js";
+import { factoryWorkflowProjectHandoff } from "./factory-workflow-handoff.js";
+import { wakeFactoryWorkflowWork } from "./factory-workflow-worker.js";
+import { decisionsTaskDescription, deliveryWorkflowTaskDescription, describeWorkspace, designBriefTaskDescription, formatIntakeAnswers, formatRequirements, ideaQuestionsTaskDescription, ideaSrdTaskDescription, retrospectiveTaskDescription, securityReviewTaskDescription, intakeSpecTaskDescription, sdlcDocsTaskDescription, testPlanTaskDescription } from "./factory-generation-prompts.js";
 import { applyFactoryRequirementBaseline } from "./factory-projects.js";
 import { factorySupersedableDecisionKeys, replaceFactoryDraftDecisions } from "./factory-decisions.js";
 import { importFactoryDesignBriefDraft } from "./factory-design.js";
@@ -99,7 +109,9 @@ export interface FactoryGenerationDeps {
 const UNAVAILABLE_AGENT_STATUSES = new Set(["terminated", "pending_approval"]);
 /** Agents picked automatically must also be awake: a paused agent never starts the task. */
 const UNPICKABLE_AGENT_STATUSES = new Set([...UNAVAILABLE_AGENT_STATUSES, "paused"]);
-const IDEA_KINDS = ["idea_questions", "idea_srd", "handover"] as const;
+const IDEA_KINDS = ["idea_questions", "idea_srd", "handover", "delivery_workflow"] as const;
+/** Delivery starts with a handover (the manager runs delivery itself, kept for older projects) or a drafted delivery workflow. */
+const DELIVERY_KINDS = ["handover", "delivery_workflow"] as const;
 const EDITABLE_DOCUMENT_STATUSES: ReadonlySet<FactoryDocumentStatus> = new Set(["draft", "approved", "changes_requested"]);
 
 function actorFields(actor: FactoryGenerationActor) {
@@ -108,6 +120,12 @@ function actorFields(actor: FactoryGenerationActor) {
 
 function documentKindLabel(kind: FactoryDocumentKind) {
   return kind.toUpperCase();
+}
+
+/** The first requirement number an SRD draft uses: 1 until a baseline exists, then the next unused number. */
+export function ideaFirstRequirementNumber(spec: { nextRequirementNumber: number; baselineVersion: number } | undefined) {
+  if (!spec || spec.baselineVersion === 0) return 1;
+  return spec.nextRequirementNumber;
 }
 
 export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {}) {
@@ -481,10 +499,12 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       updatedAt: now,
     }).where(eq(factoryProjectDocuments.id, row.id));
     if (draft.requirements.length > 0) {
-      // Same rule as the specification draft: a new set replaces the drafts and keys keep counting up.
+      // A new set replaces the drafts. Until a baseline is approved, every SRD draft
+      // numbers from REQ-001, so the SRD text and the approved keys match; after
+      // that, keys keep counting up and are never reused.
       await tx.delete(factoryRequirements)
         .where(and(eq(factoryRequirements.companyId, job.companyId), eq(factoryRequirements.projectId, job.projectId)));
-      let number = spec!.nextRequirementNumber;
+      let number = ideaFirstRequirementNumber(spec!);
       await tx.insert(factoryRequirements).values(draft.requirements.map((requirement) => {
         const entry = { companyId: job.companyId, projectId: job.projectId, number, key: factoryRequirementKey(number), ...requirement };
         number += 1;
@@ -507,6 +527,40 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     }
     const draft = parseFactoryRetrospective(document.body);
     return finishJob(tx, job, "imported", { warnings: draft.warnings, result: { proposalCount: draft.proposals.length } }, publications);
+  }
+
+  /**
+   * The manager's delivery workflow becomes the project's "Delivery" workflow
+   * in the designer, as a draft the board reviews before starting it.
+   */
+  async function importDeliveryWorkflow(tx: Tx, job: JobRow, publications: ActivityPublication[]) {
+    const document = await documentsSvc.getIssueDocumentByKey(job.issueId!, FACTORY_DELIVERY_WORKFLOW_DOCUMENT_KEY);
+    if (!document?.body?.trim()) {
+      return finishJob(tx, job, "failed", { error: `The manager finished without writing the "${FACTORY_DELIVERY_WORKFLOW_DOCUMENT_KEY}" document.` }, publications);
+    }
+    const [project] = await tx.select({ name: projects.name }).from(projects).where(eq(projects.id, job.projectId));
+    const parsed = parseFactoryDeliveryWorkflow(document.body, `Delivery: ${project?.name ?? "project"}`);
+    if (!parsed.workflow) {
+      return finishJob(tx, job, "failed", { error: `The delivery workflow cannot run: ${parsed.errors.slice(0, 5).join(" ")}`, warnings: parsed.errors }, publications);
+    }
+    // A redraft becomes a new version of the same workflow, so the designer keeps its history.
+    const [previous] = await tx.select({ result: factoryGenerationJobs.result }).from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, job.companyId),
+      eq(factoryGenerationJobs.projectId, job.projectId),
+      eq(factoryGenerationJobs.kind, "delivery_workflow"),
+      eq(factoryGenerationJobs.status, "imported"),
+    )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
+    const previousId = (previous?.result as { workflowId?: unknown } | null)?.workflowId;
+    const saved = await saveFactoryDeliveryWorkflow(tx, {
+      companyId: job.companyId,
+      projectId: job.projectId,
+      workflowId: typeof previousId === "string" ? previousId : null,
+      workflow: parsed.workflow,
+    });
+    return finishJob(tx, job, "imported", {
+      warnings: saved.missingRoles.length > 0 ? [`No agent for: ${saved.missingRoles.join(", ")}. Add these roles before starting delivery.`] : [],
+      result: { workflowId: saved.workflowId, version: saved.version, steps: parsed.workflow.nodes.length },
+    }, publications);
   }
 
   /** Imports or closes the project's running jobs whose task has finished. */
@@ -536,6 +590,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         else if (job.kind === "idea_questions") await importIdeaQuestions(tx, job, publications);
         else if (job.kind === "idea_srd") await importIdeaSrd(tx, job, publications);
         else if (job.kind === "retrospective") await importRetrospective(tx, job, publications);
+        else if (job.kind === "delivery_workflow") await importDeliveryWorkflow(tx, job, publications);
         // The delivery task is done: the manager reports in its delivery-report document.
         else await finishJob(tx, job, "imported", { result: { delivered: true } }, publications);
       });
@@ -571,6 +626,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       idea_srd: latest("idea_srd"),
       handover: latest("handover"),
       retrospective: latest("retrospective"),
+      delivery_workflow: latest("delivery_workflow"),
     };
   }
 
@@ -786,9 +842,10 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
   }
 
   async function nextRequirementKey(companyId: string, projectId: string) {
-    const [spec] = await db.select({ next: factoryProjectSpecs.nextRequirementNumber }).from(factoryProjectSpecs)
+    const [spec] = await db.select({ nextRequirementNumber: factoryProjectSpecs.nextRequirementNumber, baselineVersion: factoryProjectSpecs.baselineVersion })
+      .from(factoryProjectSpecs)
       .where(and(eq(factoryProjectSpecs.companyId, companyId), eq(factoryProjectSpecs.projectId, projectId)));
-    return factoryRequirementKey(spec?.next ?? 1);
+    return factoryRequirementKey(ideaFirstRequirementNumber(spec));
   }
 
   async function dispatchIdeaSrd(
@@ -814,17 +871,41 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
   }
 
   /**
-   * Hands an approved SRD to the Workflow Automation Manager, once per
-   * approval: a handover started after the SRD's latest approval counts, even
-   * a failed or cancelled one, which a person restarts explicitly.
+   * Tasks from earlier deliveries of this project: subtasks of legacy
+   * handover tasks and of delivery runs' "Deliver" issues. A new delivery
+   * plan builds on them instead of planning finished work again.
    */
-  async function ensureHandover(companyId: string, projectId: string, options: { force?: boolean } = {}) {
+  async function earlierDeliveryTasks(companyId: string, projectId: string) {
+    const handovers = await db.select({ issueId: factoryGenerationJobs.issueId }).from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "handover"),
+    ));
+    const runs = await db.select({ triggerPayload: factoryWorkflowExecutions.triggerPayload }).from(factoryWorkflowExecutions)
+      .innerJoin(factoryWorkflows, eq(factoryWorkflows.id, factoryWorkflowExecutions.workflowId))
+      .where(and(eq(factoryWorkflowExecutions.companyId, companyId), eq(factoryWorkflows.projectId, projectId)));
+    const parents = [
+      ...handovers.map((row) => row.issueId),
+      ...runs.map((row) => readFactoryWorkflowDeliveryIssueId(row.triggerPayload)),
+    ].filter((id): id is string => Boolean(id));
+    if (parents.length === 0) return [];
+    return db.select({ identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, [...new Set(parents)])))
+      .orderBy(asc(issues.createdAt))
+      .limit(100);
+  }
+
+  /**
+   * Hands an approved SRD to the Workflow Automation Manager, once per
+   * approval: the manager drafts the delivery workflow the board reviews in
+   * the designer. A handover started after the SRD's latest approval counts,
+   * even a failed or cancelled one, which a person restarts explicitly.
+   */
+  async function ensureHandover(companyId: string, projectId: string, options: { force?: boolean; feedback?: string | null } = {}) {
     const project = await requireProject(companyId, projectId);
     if (project.archivedAt) return null;
     const { intake, srd } = await readIdeaRecords(companyId, projectId);
     if (!intake?.questions || !srd || srd.status !== "approved" || !srd.approvedBody || !srd.approvedAt) return null;
     const [latest] = await db.select().from(factoryGenerationJobs).where(and(
-      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "handover"),
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), inArray(factoryGenerationJobs.kind, [...DELIVERY_KINDS]),
     )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
     if (latest?.status === "running") return null;
     if (latest && latest.createdAt >= srd.approvedAt && !options.force) return null;
@@ -841,21 +922,22 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       .from(agents).where(eq(agents.companyId, companyId)).orderBy(asc(agents.createdAt)))
       .filter((agent) => agent.id !== manager.id && !UNAVAILABLE_AGENT_STATUSES.has(agent.status));
     const { spec } = await readSpecState(companyId, projectId);
+    const existingWork = await earlierDeliveryTasks(companyId, projectId);
     try {
       return await dispatch({
-        companyId, projectId, kind: "handover", agentId: manager.id,
+        companyId, projectId, kind: "delivery_workflow", agentId: manager.id,
         actor: { userId: approval?.decidedByUserId ?? null },
-        feedback: null,
-        title: `Deliver ${project.name}`,
-        description: handoverTaskDescription({
-          companyId,
-          projectId,
+        feedback: options.feedback ?? null,
+        title: `Plan delivery: ${project.name}`,
+        description: deliveryWorkflowTaskDescription({
           projectName: project.name,
           srdVersion: srd.approvedVersion,
           srd: srd.approvedBody,
           requirements: (spec?.approvedBaseline ?? []) as FactoryRequirementBaselineEntry[],
           team,
           workspace,
+          feedback: options.feedback ?? null,
+          existingWork,
         }),
       });
     } catch (error) {
@@ -908,6 +990,40 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
   }
 
   /**
+   * The delivery for the SRD's current approval: the newest handover job
+   * (legacy: the manager runs delivery itself) or delivery workflow job, the
+   * workflow and its latest run, and when delivery finished.
+   */
+  async function currentDelivery(companyId: string, projectId: string, srdApprovedAt: Date | null) {
+    const [job] = await db.select().from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId),
+      inArray(factoryGenerationJobs.kind, [...DELIVERY_KINDS]),
+    )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
+    if (!job || !srdApprovedAt || job.createdAt < srdApprovedAt) return null;
+    if (job.kind === "handover") {
+      return {
+        job,
+        workflow: null,
+        deliveryIssueId: job.issueId,
+        finished: job.status === "imported" && job.issueId && job.finishedAt ? { issueId: job.issueId, at: job.finishedAt } : null,
+      };
+    }
+    const workflowId = (job.result as { workflowId?: unknown } | null)?.workflowId;
+    const workflow = job.status === "imported" && typeof workflowId === "string"
+      ? await readFactoryDeliveryWorkflow(db, companyId, workflowId, job.finishedAt ?? job.createdAt)
+      : null;
+    const run = workflow?.run ?? null;
+    return {
+      job,
+      workflow,
+      deliveryIssueId: run?.deliveryIssueId ?? null,
+      finished: run?.status === "completed" && run.outcome === "completed" && run.finishedAt
+        ? { issueId: run.deliveryIssueId, at: run.finishedAt }
+        : null,
+    };
+  }
+
+  /**
    * Once delivery is done, the manager writes a retrospective, once per
    * delivery. A failed or cancelled one is restarted by a person.
    */
@@ -916,19 +1032,20 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     if (project.archivedAt) return null;
     const { srd } = await readIdeaRecords(companyId, projectId);
     if (srd?.status !== "approved" || !srd.approvedAt) return null;
-    const jobs = await db.select().from(factoryGenerationJobs).where(and(
-      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId),
-      inArray(factoryGenerationJobs.kind, ["handover", "retrospective"]),
-    )).orderBy(desc(factoryGenerationJobs.createdAt));
-    const handover = jobs.find((job) => job.kind === "handover");
-    const retrospective = jobs.find((job) => job.kind === "retrospective");
-    if (!handover?.issueId || handover.status !== "imported" || handover.createdAt < srd.approvedAt || !handover.finishedAt) return null;
+    const delivery = await currentDelivery(companyId, projectId, srd.approvedAt);
+    if (!delivery?.finished) return null;
+    const [retrospective] = await db.select().from(factoryGenerationJobs).where(and(
+      eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "retrospective"),
+    )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
     if (retrospective?.status === "running") return null;
-    if (retrospective && retrospective.createdAt >= handover.finishedAt && !options.force) return null;
+    if (retrospective && retrospective.createdAt >= delivery.finished.at && !options.force) return null;
     const manager = await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES);
     if (!manager) return null;
     await requireDraftingAgent(companyId, project, manager.id);
-    const [deliveryIssue] = await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, handover.issueId));
+    const finishedIssueId = delivery.finished.issueId;
+    const [deliveryIssue] = finishedIssueId
+      ? await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, finishedIssueId))
+      : [];
     const skills = await db.select({ id: companySkills.id, slug: companySkills.slug, name: companySkills.name, description: companySkills.description })
       .from(companySkills).where(eq(companySkills.companyId, companyId)).orderBy(asc(companySkills.name)).limit(100);
     try {
@@ -938,7 +1055,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
         feedback: null,
         title: `Lessons learned: ${project.name}`,
         description: retrospectiveTaskDescription({
-          companyId, projectId, projectName: project.name, deliveryIssue: deliveryIssue?.identifier ?? handover.issueId, skills,
+          companyId, projectId, projectName: project.name, deliveryIssue: deliveryIssue?.identifier ?? finishedIssueId ?? delivery.workflow?.name ?? "the delivery workflow", skills,
         }),
       });
     } catch (error) {
@@ -978,19 +1095,40 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     intake: typeof factoryProjectIntakes.$inferSelect | null;
     srd: DocumentRow | null;
     jobs: Awaited<ReturnType<typeof latestJobs>>;
+    delivery: Awaited<ReturnType<typeof currentDelivery>>;
   }): FactoryIdeaStage {
-    const { intake, srd, jobs } = input;
+    const { intake, srd, jobs, delivery } = input;
     if (jobs.idea_questions?.status === "running") return "questions_drafting";
     if (jobs.idea_srd?.status === "running") return "srd_drafting";
     if (srd?.status === "approved" && srd.approvedVersion > 0) {
-      if (jobs.handover?.status === "running") return "building";
-      if (jobs.handover?.status === "imported" && srd.approvedAt && jobs.handover.createdAt >= srd.approvedAt) return "delivered";
-      return "handing_over";
+      const job = delivery?.job;
+      if (!job) return "handing_over";
+      if (job.kind === "handover") {
+        if (job.status === "running") return "building";
+        return job.status === "imported" ? "delivered" : "handing_over";
+      }
+      if (job.status === "running") return "workflow_drafting";
+      if (job.status !== "imported" || !delivery.workflow) return "handing_over";
+      const run = delivery.workflow.run;
+      if (!run || run.status === "failed" || run.status === "cancelled") return "workflow_review";
+      if (run.status === "completed") return run.outcome === "completed" ? "delivered" : "workflow_review";
+      return "building";
     }
     if (srd?.status === "in_review") return "srd_in_approval";
     if (srd?.body.trim() && intake?.questions) return "srd_review";
     if (intake?.brief && intake.questions) return "answering";
     return "idea";
+  }
+
+  /** A finished delivery run closes its "Deliver" issue, which only groups the run's tasks. */
+  async function closeDeliveryIssue(companyId: string, issueId: string) {
+    const [issue] = await db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (!issue || issue.status === "done" || issue.status === "cancelled") return;
+    try {
+      await issuesSvc.update(issueId, { status: "done", companyGuard: companyId });
+    } catch (error) {
+      logger.warn({ err: error, issueId }, "factory delivery: could not close the delivery issue");
+    }
   }
 
   /** Everything the idea page shows, after importing finished drafts and starting a due handover. */
@@ -1004,6 +1142,13 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     const jobs = await latestJobs(companyId, projectId);
     const { intake, srd } = await readIdeaRecords(companyId, projectId);
     const { spec } = await readSpecState(companyId, projectId);
+    const current = await currentDelivery(companyId, projectId, srd?.approvedAt ?? null);
+    // The page shows one delivery job: the drafted workflow, or a legacy handover.
+    const deliveryJob = current?.job.kind === "delivery_workflow" ? jobs.delivery_workflow : jobs.handover;
+    const deliveryIssueId = current ? current.deliveryIssueId : jobs.handover?.issueId ?? null;
+    if (current?.job.kind === "delivery_workflow" && current.finished && deliveryIssueId) {
+      await closeDeliveryIssue(companyId, deliveryIssueId);
+    }
     const requirements = await db.select({ key: factoryRequirements.key, title: factoryRequirements.title, priority: factoryRequirements.priority, kind: factoryRequirements.kind })
       .from(factoryRequirements)
       .where(and(eq(factoryRequirements.companyId, companyId), eq(factoryRequirements.projectId, projectId)))
@@ -1014,15 +1159,17 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       projectWorkspace(companyId, projectId),
     ]);
     let delivery: { issueId: string; identifier: string | null; status: string | null; tasks: Record<string, number>; total: number } | null = null;
-    if (jobs.handover?.issueId) {
+    if (deliveryIssueId) {
       const children = await db.select({ status: issues.status, count: count() }).from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.parentId, jobs.handover.issueId)))
+        .where(and(eq(issues.companyId, companyId), eq(issues.parentId, deliveryIssueId)))
         .groupBy(issues.status);
       const tasks = Object.fromEntries(children.map((row) => [row.status, Number(row.count)]));
+      const [parent] = await db.select({ identifier: issues.identifier, status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, deliveryIssueId)));
       delivery = {
-        issueId: jobs.handover.issueId,
-        identifier: jobs.handover.issueIdentifier ?? null,
-        status: jobs.handover.issueStatus ?? null,
+        issueId: deliveryIssueId,
+        identifier: parent?.identifier ?? null,
+        status: parent?.status ?? null,
         tasks,
         total: Object.values(tasks).reduce((sum, value) => sum + value, 0),
       };
@@ -1030,10 +1177,10 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     // The manager asks for a production release, and for missing roles, as approvals linked to its delivery task.
     let releaseApproval: ReturnType<typeof approvalView> = null;
     let hireRequests: Array<{ id: string; status: string; name: string | null; role: string | null; decisionNote: string | null; createdAt: Date }> = [];
-    if (jobs.handover?.issueId) {
-      const [release] = await linkedApprovals(companyId, jobs.handover.issueId, "request_board_approval", { key: "factoryProductionRelease", projectId });
+    if (deliveryIssueId) {
+      const [release] = await linkedApprovals(companyId, deliveryIssueId, "request_board_approval", { key: "factoryProductionRelease", projectId });
       releaseApproval = approvalView(release);
-      hireRequests = (await linkedApprovals(companyId, jobs.handover.issueId, "hire_agent")).map((row) => {
+      hireRequests = (await linkedApprovals(companyId, deliveryIssueId, "hire_agent")).map((row) => {
         const payload = (row.payload ?? {}) as Record<string, unknown>;
         return {
           id: row.id,
@@ -1066,7 +1213,7 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     }
     return {
       project: { id: project.id, name: project.name },
-      stage: ideaStage({ intake, srd, jobs }),
+      stage: ideaStage({ intake, srd, jobs, delivery: current }),
       idea: intake?.brief ?? null,
       questions: intake?.questions ?? null,
       answers: intake?.questionAnswers ?? {},
@@ -1081,7 +1228,8 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       },
       requirements,
       baselineVersion: spec?.baselineVersion ?? 0,
-      jobs: { questions: jobs.idea_questions, srd: jobs.idea_srd, handover: jobs.handover, retrospective: jobs.retrospective },
+      jobs: { questions: jobs.idea_questions, srd: jobs.idea_srd, handover: deliveryJob, retrospective: jobs.retrospective },
+      deliveryWorkflow: current?.workflow ?? null,
       agents: {
         drafter: drafter ? { id: drafter.id, name: drafter.name, role: drafter.role } : null,
         manager: manager ? { id: manager.id, name: manager.name, role: manager.role } : null,
@@ -1174,8 +1322,11 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       return ideaState(companyId, projectId);
     },
 
-    /** Starts the handover again, after a failed or cancelled delivery task. */
-    async restartHandover(companyId: string, projectId: string) {
+    /**
+     * Asks the manager for the delivery workflow again: after a failed or
+     * cancelled draft, or to redraft it with the board's feedback.
+     */
+    async restartHandover(companyId: string, projectId: string, input: { feedback?: string | null } = {}) {
       await reconcileJobs(companyId, projectId);
       await reconcileDocuments(companyId, projectId);
       const { srd } = await readIdeaRecords(companyId, projectId);
@@ -1186,8 +1337,66 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
       if (!(await projectWorkspace(companyId, projectId))) {
         throw unprocessable("Set up the project workspace (a local folder or a repository) before handing over.", { code: "no_workspace" });
       }
-      const job = await ensureHandover(companyId, projectId, { force: true });
+      const { srd: approved } = await readIdeaRecords(companyId, projectId);
+      const run = (await currentDelivery(companyId, projectId, approved?.approvedAt ?? null))?.workflow?.run;
+      if (run && ["queued", "running", "waiting_approval"].includes(run.status)) {
+        throw conflict("Delivery is running. Cancel the run in the designer before redrafting its workflow.");
+      }
+      const job = await ensureHandover(companyId, projectId, { force: true, feedback: input.feedback?.trim() || null });
       if (!job) throw conflict("A delivery task is already running for this project.");
+      return ideaState(companyId, projectId);
+    },
+
+    /**
+     * Runs the reviewed delivery workflow: steps without an agent get the
+     * company's agent for their role, the run's tasks are filed under one
+     * "Deliver" issue, and the engine takes it from there.
+     */
+    async startDelivery(companyId: string, projectId: string, actor: FactoryGenerationActor) {
+      const project = await requireProject(companyId, projectId);
+      if (project.archivedAt) throw conflict("This project is archived.");
+      await reconcileJobs(companyId, projectId);
+      const { srd } = await readIdeaRecords(companyId, projectId);
+      if (srd?.status !== "approved" || !srd.approvedAt) throw conflict("Approve the SRD before starting delivery.");
+      const current = await currentDelivery(companyId, projectId, srd.approvedAt);
+      if (current?.job.kind !== "delivery_workflow" || current.job.status !== "imported" || !current.workflow) {
+        throw conflict("The manager has not drafted a delivery workflow for this SRD yet.");
+      }
+      const run = current.workflow.run;
+      if (run && ["queued", "running", "waiting_approval"].includes(run.status)) throw conflict("Delivery is already running.");
+      const workflowId = current.workflow.workflowId;
+      const prepared = await prepareFactoryDeliveryWorkflow(db, companyId, workflowId, actor.userId);
+      if (!prepared) throw notFound("Factory workflow not found");
+      if (prepared.missingRoles.length > 0) {
+        throw unprocessable(
+          `No agent can take these steps: ${prepared.missingRoles.join(", ").replaceAll("_", " ")}. Hire agents for these roles, or choose agents for the steps in the designer.`,
+          { code: "missing_roles", roles: prepared.missingRoles },
+        );
+      }
+      const handoffPayload = await factoryWorkflowProjectHandoff(db, { handoff })(companyId, workflowId, projectId, prepared.version);
+      const executions = factoryWorkflowExecutionService(db);
+      await executions.activate(companyId, workflowId);
+      const parent = await issuesSvc.create(companyId, {
+        title: `Deliver ${project.name}`,
+        description: [
+          `Delivery of **${project.name}** (SRD v${srd.approvedVersion}), run by the "${current.workflow.name}" workflow (v${prepared.version}).`,
+          "Each workflow step is a subtask of this issue. Release approvals appear under Approvals.",
+        ].join("\n"),
+        status: "todo",
+        priority: "high",
+        projectId,
+        createdByUserId: actor.userId,
+      });
+      const execution = await executions.startManual(companyId, workflowId, actor.userId, {
+        handoff: handoffPayload,
+        deliveryIssueId: parent.id,
+        factoryDelivery: { projectId, srdVersion: srd.approvedVersion },
+      });
+      await logActivity(db, {
+        companyId, ...actorFields(actor), action: "factory_idea.delivery_started", entityType: "project", entityId: projectId,
+        details: { workflowId, version: prepared.version, executionId: execution.id, issueId: parent.id },
+      });
+      wakeFactoryWorkflowWork(db);
       return ideaState(companyId, projectId);
     },
 
@@ -1274,8 +1483,8 @@ export function factoryGenerationService(db: Db, deps: FactoryGenerationDeps = {
     /** Asks the manager for the retrospective again, after a failed or cancelled one. */
     async restartRetrospective(companyId: string, projectId: string) {
       await reconcileJobs(companyId, projectId);
-      const jobs = await latestJobs(companyId, projectId);
-      if (jobs.handover?.status !== "imported") throw conflict("Lessons learned start once delivery is done.");
+      const { srd } = await readIdeaRecords(companyId, projectId);
+      if (!(await currentDelivery(companyId, projectId, srd?.approvedAt ?? null))?.finished) throw conflict("Lessons learned start once delivery is done.");
       if (!(await findAgentByRoles(companyId, FACTORY_IDEA_MANAGER_ROLES))) {
         throw unprocessable("Add an agent with the PM role to act as the Workflow Automation Manager.", { code: "no_manager_agent" });
       }

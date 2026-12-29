@@ -1,4 +1,7 @@
 import {
+  FACTORY_AGENT_ROLES,
+  FACTORY_APPROVER_ROLES,
+  FACTORY_DELIVERY_WORKFLOW_DOCUMENT_KEY,
   FACTORY_LEARNING_APPROVAL_MARKER,
   FACTORY_RETROSPECTIVE_DOCUMENT_KEY,
   MAX_FACTORY_LEARNING_PROPOSALS,
@@ -599,6 +602,98 @@ export function handoverTaskDescription(input: {
     input.team.length > 0
       ? input.team.map((member) => `- **${member.name}** (${member.role}${member.title ? `, ${member.title}` : ""}): agent id \`${member.id}\``).join("\n")
       : "_No other agents yet. Ask the board to add the agents you need (for example an engineer, a QA engineer and a DevOps engineer)._",
+    "",
+    "## Approved requirements",
+    formatRequirements(input.requirements),
+    "",
+    `## Approved SRD (v${input.srdVersion})`,
+    input.srd,
+  ].join("\n");
+}
+
+/** A small example the manager can follow: setup, features in parallel, checks, release approval, production. */
+const DELIVERY_WORKFLOW_EXAMPLE = {
+  name: "Delivery",
+  nodes: [
+    { id: "start", type: "trigger" },
+    { id: "setup", type: "agent_task", config: { role: "devops", instructions: "Set up the project\nCreate the repository scaffold, CI and a staging environment in the project workspace." } },
+    { id: "split", type: "parallel" },
+    { id: "feature_auth", type: "agent_task", config: { role: "developer", instructions: "Build sign-in (REQ-001, REQ-002)\nAcceptance criteria: ..." } },
+    { id: "feature_tasks", type: "agent_task", config: { role: "developer", instructions: "Build task lists (REQ-003)\nAcceptance criteria: ..." } },
+    { id: "merge", type: "join", config: { joinPolicy: "all" } },
+    { id: "tests", type: "agent_task", config: { role: "qa", instructions: "Prove the acceptance criteria\nRun the test plan against staging and report results." } },
+    { id: "security", type: "agent_task", config: { role: "security_reviewer", instructions: "Security check\nReview the code and staging for the open security findings." } },
+    { id: "staging", type: "agent_task", config: { role: "devops", instructions: "Deploy to staging\nShare the staging URL and the rollback plan." } },
+    { id: "release", type: "approval", config: { approverRole: "product_owner", instructions: "Approve the production release: REQ keys included, test results, staging URL, rollback plan." } },
+    { id: "production", type: "agent_task", config: { role: "devops", instructions: "Deploy to production\nDeploy the approved release and confirm it runs." } },
+    { id: "done", type: "end", config: { outcome: "completed" } },
+  ],
+  edges: [
+    { source: "start", target: "setup" }, { source: "setup", target: "split" },
+    { source: "split", target: "feature_auth" }, { source: "split", target: "feature_tasks" },
+    { source: "feature_auth", target: "merge" }, { source: "feature_tasks", target: "merge" },
+    { source: "merge", target: "tests" }, { source: "tests", target: "security" }, { source: "security", target: "staging" },
+    { source: "staging", target: "release" }, { source: "release", target: "production" }, { source: "production", target: "done" },
+  ],
+};
+
+/** The manager plans delivery as a workflow the board reviews in the designer before it runs. */
+export function deliveryWorkflowTaskDescription(input: {
+  projectName: string;
+  srdVersion: number;
+  srd: string;
+  requirements: FactoryRequirementBaselineEntry[];
+  team: HandoverTeamMember[];
+  workspace?: HandoverWorkspace | null;
+  feedback?: string | null;
+  /** Tasks from earlier deliveries of this project, with their status. */
+  existingWork?: Array<{ identifier: string | null; title: string; status: string }>;
+}): string {
+  const work = (input.existingWork ?? []).filter((task) => task.status !== "cancelled");
+  const line = (task: { identifier: string | null; title: string; status: string }) => `- ${task.identifier ?? "task"} (${task.status.replace("_", " ")}): ${task.title}`;
+  const done = work.filter((task) => task.status === "done");
+  const active = work.filter((task) => task.status === "in_progress" || task.status === "in_review");
+  const open = work.filter((task) => task.status !== "done" && task.status !== "in_progress" && task.status !== "in_review");
+  return [
+    `You are the Workflow Automation Manager for the software project **${input.projectName}**.`,
+    `The Software Requirements Document (SRD) v${input.srdVersion} below has been approved. Plan its delivery as a **workflow**: the steps the team's agents carry out, in order, with the parts that can run at the same time in parallel. The board reviews your workflow in the workflow designer, edits it if needed, and then starts it. The workflow engine creates and assigns each step's task; **you do not create tasks or assign agents in this task.**`,
+    "",
+    "## Where the code lives",
+    input.workspace ? describeWorkspace(input.workspace) : "_No project workspace is set yet._",
+    "",
+    "## How to write the workflow",
+    `Write an issue document on this task with key \`${FACTORY_DELIVERY_WORKFLOW_DOCUMENT_KEY}\` that holds one JSON block, then mark this task **done**. The JSON has \`name\`, \`nodes\` and \`edges\`:`,
+    "- `trigger`: exactly one, the start.",
+    `- \`agent_task\`: one piece of work for one agent. \`config.role\` is one of ${FACTORY_AGENT_ROLES.map((role) => `\`${role}\``).join(", ")}; the board's agents are matched by role when the run starts. \`config.instructions\`: the first line is the task title; then the outcome, the REQ keys it delivers and the acceptance criteria.`,
+    "- `parallel` (two or more outgoing edges) and `join` (two or more incoming edges, `joinPolicy` `all`): steps that can run at the same time.",
+    `- \`approval\`: a board sign-off; \`config.approverRole\` is one of ${FACTORY_APPROVER_ROLES.map((role) => `\`${role}\``).join(", ")}. **Put one before the production deployment**; production never runs without it.`,
+    "- `end`: at least one, with `outcome` `completed`.",
+    "- `edges`: `{ \"source\": \"<id>\", \"target\": \"<id>\" }`. Every step is reachable from the trigger and leads to an end. No loops: a step that fails is retried by the engine.",
+    "Ids use letters, digits, `_` and `-`. Positions are not needed; the designer lays the steps out.",
+    "",
+    "Cover: project setup in the workspace (first), each feature (small enough for one agent, in parallel where they are independent), tests that prove the acceptance criteria, a security check, a staging deployment, the release approval, and the production deployment the SRD describes. Do not change the approved scope.",
+    "",
+    "Example (shape only, plan this project's own steps):",
+    "```json",
+    JSON.stringify(DELIVERY_WORKFLOW_EXAMPLE, null, 1),
+    "```",
+    ...(work.length > 0 ? [
+      "",
+      "## Work already done on this project",
+      "An earlier delivery already built part of this project in the workspace. **Plan only the remaining work.**",
+      ...(done.length > 0 ? ["", "Done: the code exists. Do not plan these again; later steps build on them.", ...done.map(line)] : []),
+      ...(active.length > 0 ? ["", "In progress: an agent is still working on these. Do not duplicate them. Add a step only to finish or verify one, naming its key.", ...active.map(line)] : []),
+      ...(open.length > 0 ? ["", "Not started or blocked: nobody coordinates these any more. Plan their work as steps of your workflow, naming the old key in the instructions so the board can close it.", ...open.map(line)] : []),
+      "",
+      "Project setup is a step only if the done work above does not already cover it.",
+    ] : []),
+    ...(input.feedback ? ["", "## Board feedback on your previous workflow", input.feedback] : []),
+    "",
+    "## The team",
+    input.team.length > 0
+      ? input.team.map((member) => `- **${member.name}** (${member.role}${member.title ? `, ${member.title}` : ""})`).join("\n")
+      : "_No other agents yet._",
+    "If a step needs a role nobody has, still include it with the right role: the board is told which roles to add before the run can start.",
     "",
     "## Approved requirements",
     formatRequirements(input.requirements),

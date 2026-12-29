@@ -5,6 +5,7 @@ import {
   approvals,
   documents,
   factoryGenerationJobs,
+  factoryWorkflowExecutions,
   factorySecurityEvents,
   factorySecurityFindings,
   factorySecurityRegisters,
@@ -37,6 +38,7 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
+import { readFactoryWorkflowDeliveryIssueId } from "./factory-workflow-engine.js";
 import { factoryKnownRequirementKeys } from "./factory-decisions.js";
 import { securityCheckTaskDescription, securityFixTaskDescription, securityRoutingTaskDescription } from "./factory-generation-prompts.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
@@ -290,12 +292,26 @@ export function factorySecurityService(db: Db, deps: FactorySecurityDeps = {}) {
   }
 
   /** The project's latest delivery task (the manager's handover), so fixes show up as its subtasks. */
+  /**
+   * The project's delivery: a legacy handover (the manager runs delivery and
+   * plans fixes into it while it runs), or a delivery workflow, whose run
+   * files its tasks under one "Deliver" issue.
+   */
   async function latestHandover(tx: Tx | Db, companyId: string, projectId: string) {
-    const [handover] = await tx.select({ issueId: factoryGenerationJobs.issueId, status: factoryGenerationJobs.status, agentId: factoryGenerationJobs.agentId })
+    const [job] = await tx.select({ kind: factoryGenerationJobs.kind, issueId: factoryGenerationJobs.issueId, status: factoryGenerationJobs.status, agentId: factoryGenerationJobs.agentId, result: factoryGenerationJobs.result })
       .from(factoryGenerationJobs).where(and(
-        eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId), eq(factoryGenerationJobs.kind, "handover"),
+        eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.projectId, projectId),
+        inArray(factoryGenerationJobs.kind, ["handover", "delivery_workflow"]),
       )).orderBy(desc(factoryGenerationJobs.createdAt)).limit(1);
-    return handover ?? null;
+    if (!job) return null;
+    if (job.kind === "handover") return { issueId: job.issueId, status: job.status, agentId: job.agentId };
+    const workflowId = (job.result as { workflowId?: unknown } | null)?.workflowId;
+    if (typeof workflowId !== "string") return null;
+    const [run] = await tx.select({ triggerPayload: factoryWorkflowExecutions.triggerPayload }).from(factoryWorkflowExecutions)
+      .where(and(eq(factoryWorkflowExecutions.companyId, companyId), eq(factoryWorkflowExecutions.workflowId, workflowId)))
+      .orderBy(desc(factoryWorkflowExecutions.createdAt)).limit(1);
+    // No manager routing: the workflow engine, not the manager, runs these tasks.
+    return { issueId: run ? readFactoryWorkflowDeliveryIssueId(run.triggerPayload) : null, status: "workflow", agentId: null };
   }
 
   async function deliveryIssueId(tx: Tx | Db, companyId: string, projectId: string) {

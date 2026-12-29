@@ -28,6 +28,7 @@ import {
   updateFactoryTestCaseSchema,
   saveFactoryIntakeSchema,
   startFactoryIntakeSpecGenerationSchema,
+  restartFactoryHandoverSchema,
   startFactorySdlcGenerationSchema,
   updateFactoryDocumentSchema,
   updateFactoryRequirementSchema,
@@ -162,9 +163,14 @@ export function factoryProjectRoutes(db: Db) {
     res.status(202).json(await generation.reviseIdeaSrd(companyId, projectId, boardActor(req), req.body));
   });
 
-  router.post("/companies/:companyId/projects/:projectId/factory/idea/handover", async (req, res) => {
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/handover", validate(restartFactoryHandoverSchema), async (req, res) => {
     const { companyId, projectId } = await writableProject(req);
-    res.status(202).json(await generation.restartHandover(companyId, projectId));
+    res.status(202).json(await generation.restartHandover(companyId, projectId, req.body));
+  });
+
+  router.post("/companies/:companyId/projects/:projectId/factory/idea/delivery/start", async (req, res) => {
+    const { companyId, projectId } = await writableProject(req);
+    res.status(202).json(await generation.startDelivery(companyId, projectId, boardActor(req)));
   });
 
   router.post("/companies/:companyId/projects/:projectId/factory/idea/workspace-ready", async (req, res) => {

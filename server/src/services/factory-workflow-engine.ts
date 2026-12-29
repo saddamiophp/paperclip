@@ -73,6 +73,12 @@ export interface FactoryWorkflowHandoff {
   designVersion?: number;
 }
 
+/** The parent issue a Factory delivery run files its tasks under, when it has one. */
+export function readFactoryWorkflowDeliveryIssueId(triggerPayload: unknown): string | null {
+  const value = (triggerPayload as { deliveryIssueId?: unknown } | null)?.deliveryIssueId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 export function readFactoryWorkflowHandoff(triggerPayload: unknown): FactoryWorkflowHandoff | null {
   const handoff = (triggerPayload as { handoff?: unknown } | null)?.handoff;
   if (!handoff || typeof handoff !== "object") return null;
@@ -428,6 +434,8 @@ export function factoryWorkflowEngine(db: Db, deps: FactoryWorkflowEngineDeps = 
       const attempt = row.attempt + 1;
       const handoff = readFactoryWorkflowHandoff(this.execution.triggerPayload);
       const attachments = handoff ? await this.handoffAttachments(handoff) : [];
+      // A Factory delivery run groups its tasks under one delivery issue.
+      const deliveryIssueId = readFactoryWorkflowDeliveryIssueId(this.execution.triggerPayload);
       const description = [
         node.config.instructions,
         ...(handoff ? ["", handoffBrief(handoff)] : []),
@@ -444,6 +452,7 @@ export function factoryWorkflowEngine(db: Db, deps: FactoryWorkflowEngineDeps = 
         priority: "medium",
         assigneeAgentId,
         ...(handoff ? { projectId: handoff.projectId } : {}),
+        ...(deliveryIssueId ? { parentId: deliveryIssueId } : {}),
         createdByUserId: this.execution.createdByUserId,
       }, this.tx);
       this.setNode(node.id, "running", {

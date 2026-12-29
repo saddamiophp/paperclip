@@ -110,7 +110,17 @@ export interface FactoryCommandCenterProject {
   updatedAt: string;
   intake: { status: FactoryIntakeStatus | "not_started"; progress: { answered: number; required: number } };
   /** Idea path: whether the idea is described, how many questions were asked (null before), and the latest handover's status. */
-  idea: { described: boolean; questionCount: number | null; handover: FactoryGenerationStatus | null; releasePending: boolean; learningPending: boolean; hiresPending: number };
+  idea: {
+    described: boolean;
+    questionCount: number | null;
+    handover: FactoryGenerationStatus | null;
+    /** The latest handover is a drafted delivery workflow, and the state of its latest run. */
+    deliveryWorkflow: boolean;
+    deliveryRun: "none" | "running" | "completed" | "stopped" | null;
+    releasePending: boolean;
+    learningPending: boolean;
+    hiresPending: number;
+  };
   spec: { status: FactorySpecStatus; baselineVersion: number; approvalId: string | null; requirementCount: number; approvedCount: number };
   documents: Record<FactoryDocumentKind, { status: FactoryDocumentStatus; approvedVersion: number; hasDraft: boolean }>;
   generating: FactoryGenerationKind[];
@@ -344,6 +354,38 @@ export interface FactoryGenerationJob {
 export type FactoryGenerationJobs = Record<FactoryGenerationKind, FactoryGenerationJob | null>;
 
 /** The idea-to-delivery page: idea, questions, SRD and delivery, as the server derives them. */
+/** One step of a delivery run: an agent task or a board approval. */
+export interface FactoryDeliveryStep {
+  nodeId: string;
+  type: string;
+  title: string;
+  role: string | null;
+  status: string;
+  issue: { id: string; identifier: string | null; status: string } | null;
+  approval: { id: string; status: string } | null;
+}
+
+/** The delivery workflow the manager drafted, and its latest run. */
+export interface FactoryDeliveryWorkflow {
+  workflowId: string;
+  name: string;
+  status: string;
+  version: number;
+  agentSteps: number;
+  /** Workflow roles no company agent can fill: delivery cannot start until they are added. */
+  missingRoles: string[];
+  run: {
+    id: string;
+    status: string;
+    outcome: string | null;
+    error: string | null;
+    startedAt: string | null;
+    finishedAt: string | null;
+    deliveryIssueId: string | null;
+    steps: FactoryDeliveryStep[];
+  } | null;
+}
+
 export interface FactoryIdeaState {
   project: { id: string; name: string };
   stage: FactoryIdeaStage;
@@ -371,6 +413,8 @@ export interface FactoryIdeaState {
   /** Where agents write the code: the project's primary workspace. Delivery waits for one. */
   workspace: { id: string; name: string; sourceType: string; cwd: string | null; repoUrl: string | null } | null;
   releaseApproval: FactoryIdeaApproval | null;
+  /** The manager's delivery workflow, once drafted (older projects were handed over without one). */
+  deliveryWorkflow: FactoryDeliveryWorkflow | null;
   /** Hires the manager asked for from its delivery task (Paperclip hire approvals). */
   hireRequests: Array<{ id: string; status: string; name: string | null; role: string | null; decisionNote: string | null; createdAt: string }>;
   /** The manager's retrospective after delivery, with the skill changes it proposes. */
@@ -455,8 +499,10 @@ export const factoryProjectsApi = {
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/answers`, input),
   reviseIdeaSrd: (companyId: string, projectId: string, input: ReviseFactoryIdeaSrdInput) =>
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/srd/revise`, input),
-  restartHandover: (companyId: string, projectId: string) =>
-    api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/handover`, {}),
+  restartHandover: (companyId: string, projectId: string, feedback?: string) =>
+    api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/handover`, feedback ? { feedback } : {}),
+  startDelivery: (companyId: string, projectId: string) =>
+    api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/delivery/start`, {}),
   workspaceReady: (companyId: string, projectId: string) =>
     api.post<FactoryIdeaState>(`${base(companyId, projectId)}/idea/workspace-ready`, {}),
   srdVersions: (companyId: string, projectId: string) =>

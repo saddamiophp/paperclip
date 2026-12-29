@@ -39,7 +39,10 @@ function nextStep(project: FactoryCommandCenterProject): { label: string; tab: P
   if (project.idea.hiresPending > 0) return { label: `Approve ${project.idea.hiresPending} team request${project.idea.hiresPending === 1 ? "" : "s"}`, tab: "idea" };
   if (drafting("handover")) return { label: "Agents are delivering", tab: "idea" };
   if (project.idea.handover === null) return { label: "Handing over to the manager", tab: "idea" };
+  if (drafting("delivery_workflow")) return { label: "Manager is planning delivery", tab: "idea" };
   if (project.idea.handover !== "imported") return { label: "Hand over again", tab: "idea" };
+  if (project.idea.deliveryRun === "none" || project.idea.deliveryRun === "stopped") return { label: "Review and start delivery", tab: "idea" };
+  if (project.idea.deliveryRun === "running") return { label: "Delivery is running", tab: "idea" };
   // Delivered. The records are optional, so only problems and pending decisions ask for attention.
   if (project.idea.learningPending) return { label: "Approve lessons learned", tab: "idea" };
   if (drafting("retrospective")) return { label: "Manager is writing lessons learned", tab: "idea" };

@@ -3725,6 +3725,13 @@
       "when": 1798455422092,
       "tag": "0533_factory_security_fix_tasks",
       "breakpoints": true
+    },
+    {
+      "idx": 534,
+      "version": "7",
+      "when": 1798463067692,
+      "tag": "0534_factory_delivery_workflow",
+      "breakpoints": true
     }
   ]
 }

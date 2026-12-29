@@ -102,6 +102,19 @@ export async function applyFactoryRequirementBaseline(
   return { baselineVersion, requirementCount: rows.length };
 }
 
+/** For a drafted delivery workflow: whether it is still in review, running or delivered. */
+function deliveryRunSummary(
+  job: { kind: string; workflowId: string | null } | undefined,
+  runs: Array<{ workflowId: string; status: string; outcome: string | null }>,
+): { deliveryWorkflow: boolean; deliveryRun: "none" | "running" | "completed" | "stopped" | null } {
+  if (job?.kind !== "delivery_workflow") return { deliveryWorkflow: false, deliveryRun: null };
+  const run = runs.find((row) => row.workflowId === job.workflowId);
+  if (!run) return { deliveryWorkflow: true, deliveryRun: "none" };
+  if (run.status === "completed" && run.outcome === "completed") return { deliveryWorkflow: true, deliveryRun: "completed" };
+  if (run.status === "completed" || run.status === "failed" || run.status === "cancelled") return { deliveryWorkflow: true, deliveryRun: "stopped" };
+  return { deliveryWorkflow: true, deliveryRun: "running" };
+}
+
 export function factoryProjectService(db: Db) {
   async function requireProject(runner: Db | Tx, companyId: string, projectId: string) {
     const [project] = await runner.select({ id: projects.id, name: projects.name, archivedAt: projects.archivedAt })
@@ -429,12 +442,22 @@ export function factoryProjectService(db: Db) {
       const runningJobs = await db.select({ projectId: factoryGenerationJobs.projectId, kind: factoryGenerationJobs.kind })
         .from(factoryGenerationJobs)
         .where(and(eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.status, "running")));
-      // The latest handover per project: the idea path's delivery state.
+      // The latest handover or delivery workflow draft per project: the idea path's delivery state.
       const handovers = await db.selectDistinctOn([factoryGenerationJobs.projectId], {
-        projectId: factoryGenerationJobs.projectId, status: factoryGenerationJobs.status,
+        projectId: factoryGenerationJobs.projectId, status: factoryGenerationJobs.status, kind: factoryGenerationJobs.kind,
+        workflowId: sql<string | null>`${factoryGenerationJobs.result}->>'workflowId'`,
       }).from(factoryGenerationJobs)
-        .where(and(eq(factoryGenerationJobs.companyId, companyId), eq(factoryGenerationJobs.kind, "handover")))
+        .where(and(eq(factoryGenerationJobs.companyId, companyId), inArray(factoryGenerationJobs.kind, ["handover", "delivery_workflow"])))
         .orderBy(factoryGenerationJobs.projectId, desc(factoryGenerationJobs.createdAt));
+      // The latest run of each drafted delivery workflow: a drafted workflow is delivered only when its run completes.
+      const deliveryWorkflowIds = handovers.map((row) => row.workflowId).filter((id): id is string => Boolean(id));
+      const deliveryRuns = deliveryWorkflowIds.length > 0
+        ? await db.selectDistinctOn([factoryWorkflowExecutions.workflowId], {
+          workflowId: factoryWorkflowExecutions.workflowId, status: factoryWorkflowExecutions.status, outcome: factoryWorkflowExecutions.outcome,
+        }).from(factoryWorkflowExecutions)
+          .where(and(eq(factoryWorkflowExecutions.companyId, companyId), inArray(factoryWorkflowExecutions.workflowId, deliveryWorkflowIds)))
+          .orderBy(factoryWorkflowExecutions.workflowId, desc(factoryWorkflowExecutions.createdAt))
+        : [];
       // Production releases the Workflow Automation Manager is waiting on.
       const releaseRequests = await db.select({ projectId: sql<string>`${approvals.payload}->'factoryProductionRelease'->>'projectId'` }).from(approvals)
         .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), sql`${approvals.payload} ? 'factoryProductionRelease'`));
@@ -468,6 +491,7 @@ export function factoryProjectService(db: Db) {
             described: Boolean(intake?.brief),
             questionCount: intake?.questions ? intake.questions.length : null,
             handover: handovers.find((row) => row.projectId === project.id)?.status ?? null,
+            ...deliveryRunSummary(handovers.find((row) => row.projectId === project.id), deliveryRuns),
             releasePending: releaseRequests.some((row) => row.projectId === project.id),
             learningPending: learningRequests.some((row) => row.projectId === project.id),
             hiresPending: new Set(hireRequests.filter((row) => row.projectId === project.id).map((row) => row.id)).size,

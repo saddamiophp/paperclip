@@ -147,7 +147,7 @@ export const factoryGenerationJobs = pgTable(
       columns: [table.companyId, table.projectId],
       foreignColumns: [projects.companyId, projects.id],
     }).onDelete("cascade"),
-    kindCheck: check("factory_generation_jobs_kind_check", sql`${table.kind} in ('intake_spec', 'sdlc_docs', 'test_plan', 'decisions', 'security_review', 'design_brief', 'idea_questions', 'idea_srd', 'handover', 'retrospective')`),
+    kindCheck: check("factory_generation_jobs_kind_check", sql`${table.kind} in ('intake_spec', 'sdlc_docs', 'test_plan', 'decisions', 'security_review', 'design_brief', 'idea_questions', 'idea_srd', 'handover', 'retrospective', 'delivery_workflow')`),
     statusCheck: check("factory_generation_jobs_status_check", sql`${table.status} in ('running', 'imported', 'failed', 'cancelled')`),
   }),
 );

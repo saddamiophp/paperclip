@@ -44,6 +44,8 @@ export const FACTORY_IDEA_STAGES = [
   "srd_review",
   "srd_in_approval",
   "handing_over",
+  "workflow_drafting",
+  "workflow_review",
   "building",
   "delivered",
 ] as const;
