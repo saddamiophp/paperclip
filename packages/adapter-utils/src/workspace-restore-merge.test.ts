@@ -143,6 +143,28 @@ describe("workspace restore merge", () => {
     ).resolves.toBe("ssh codex\n");
   });
 
+  // Windows refuses to flush a file opened read-only (EPERM), so every file copy
+  // in the merge failed there. A read-only source must also survive the copy.
+  it("flushes and publishes writable and read-only files on every platform", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-merge-flush-"));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    await mkdir(targetDir);
+    await mkdir(sourceDir);
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [] });
+    await writeFile(path.join(sourceDir, "plain.txt"), "plain");
+    await writeFile(path.join(sourceDir, "locked.txt"), "locked");
+    await chmod(path.join(sourceDir, "locked.txt"), 0o444);
+
+    await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+
+    expect(await readFile(path.join(targetDir, "plain.txt"), "utf8")).toBe("plain");
+    expect(await readFile(path.join(targetDir, "locked.txt"), "utf8")).toBe("locked");
+    expect((await stat(path.join(targetDir, "locked.txt"))).mode & 0o222).toBe(0);
+    expect((await readdir(targetDir)).sort()).toEqual(["locked.txt", "plain.txt"]);
+  });
+
   it("preserves a host file replacing a deleted baseline directory and continues the restore", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-conflict-"));
     cleanupDirs.push(rootDir);

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
+import { flushFile } from "./flush-file.js";
 import { directorySnapshotSha256, withDirectoryMergeLock, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import { assertWorkspaceManifestDiskSpace } from "./workspace-manifest.js";
 import type { GitWorkspaceSnapshot } from "./git-workspace-sync.js";
@@ -278,10 +279,7 @@ export async function publishWorkspaceSeedGeneration(
             const [cached, recovery] = await Promise.all([fs.lstat(target), fs.lstat(seed.gitArchivePath)]);
             if (cached.dev === recovery.dev && cached.ino === recovery.ino) throw new Error("workspace_seed_cache_recovery_alias");
           }
-          if (flush) await measure("workspace.seed_cache_sync", async () => {
-            const file = await fs.open(target, "r");
-            try { await file.sync(); } finally { await file.close(); }
-          });
+          if (flush) await measure("workspace.seed_cache_sync", () => flushFile(target));
           return measure("workspace.seed_cache_hash", () => digest(target));
         };
         const workspaceSha256 = await copy(seed.workspaceArchivePath, "workspace.tar");

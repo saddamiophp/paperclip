@@ -54,8 +54,47 @@ describe("controller process-space identity", () => {
     expect(owner.sameProcessSpace(first.hostHash)).toBe(true);
   });
 
+  it("uses the Windows machine GUID once per module, so a restarted server judges its earlier runs", async () => {
+    platform("win32");
+    const registry = (guid: string) =>
+      `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    ${guid}\r\n\r\n`;
+    state.sysctl.mockReturnValue(registry(firstBoot));
+    const owner = await fresh();
+    const first = await owner.currentControllerProcess();
+    expect(first.hostHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.stringify(first)).not.toContain(firstBoot);
+    expect(state.sysctl).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\\System32\\reg\.exe$/i),
+      ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"],
+      { encoding: "utf8", timeout: 10_000, maxBuffer: 4_096, windowsHide: true });
+    expect(state.read).not.toHaveBeenCalled(); expect(state.link).not.toHaveBeenCalled();
+    const restarted = await fresh();
+    expect(restarted.sameProcessSpace(first.hostHash)).toBe(true);
+    expect(restarted.sameProcessSpace("unknown")).toBe(false);
+    state.sysctl.mockReturnValue(registry(secondBoot));
+    expect((await fresh()).sameProcessSpace(first.hostHash)).toBe(false);
+  });
+
+  // A server that starts on a busy machine can time out on its first read. The
+  // identity is fixed for the process, so giving up would leave it unknown.
+  it("reads the Windows machine GUID again after a timed-out first read", async () => {
+    platform("win32");
+    state.sysctl.mockImplementationOnce(() => { throw Object.assign(new Error("spawnSync reg.exe ETIMEDOUT"), { code: "ETIMEDOUT" }); });
+    state.sysctl.mockReturnValue(`    MachineGuid    REG_SZ    ${firstBoot}\r\n`);
+    expect((await (await fresh()).currentControllerProcess()).hostHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(state.sysctl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["unreadable", "malformed"] as const)("fails closed for a %s Windows machine GUID", async mode => {
+    platform("win32");
+    if (mode === "unreadable") state.sysctl.mockImplementation(() => { throw new Error("reg.exe unavailable"); });
+    if (mode === "malformed") state.sysctl.mockReturnValue("    MachineGuid    REG_SZ    not-a-guid\r\n");
+    const owner = await fresh();
+    expect((await owner.currentControllerProcess()).hostHash).toBe("unknown");
+    expect(owner.sameProcessSpace("unknown")).toBe(false);
+  });
+
   it.each(["unreadable", "malformed", "unsupported"] as const)("fails closed without an owner PID probe for %s identity", async mode => {
-    platform(mode === "unsupported" ? "win32" : "darwin");
+    platform(mode === "unsupported" ? "freebsd" : "darwin");
     if (mode === "unreadable") state.sysctl.mockImplementation(() => { throw new Error("sysctl unavailable"); });
     if (mode === "malformed") state.sysctl.mockReturnValue("not-a-kernel-uuid");
     const owner = await fresh();

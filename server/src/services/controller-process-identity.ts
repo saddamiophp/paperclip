@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
+import path from "node:path";
 import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
@@ -53,10 +54,30 @@ function readDeployment(value: unknown): ControllerDeployment | null {
 const bootId = randomUUID();
 export const UNKNOWN_PROCESS_SPACE = "unknown";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The GUID Windows creates at installation, or "" when the output has none.
+ * The read normally takes milliseconds, but starting any process can take
+ * seconds on a busy machine. The result is fixed until the server restarts, so
+ * it gets a generous limit and a second attempt.
+ */
+function readWindowsMachineGuid(): string {
+  const reg = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const query = () => execFileSync(reg, ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"], {
+    encoding: "utf8", timeout: 10_000, maxBuffer: 4_096, windowsHide: true,
+  });
+  let output: string;
+  try { output = query(); } catch { output = query(); }
+  return /^\s*MachineGuid\s+REG_SZ\s+(\S+)\s*$/m.exec(output)?.[1]?.toLowerCase() ?? "";
+}
+
 /**
  * Names the space in which PIDs are comparable: one kernel boot and, on Linux,
  * one PID namespace. Containers that share a hostname but not a PID namespace
- * get different values. When the space cannot be read, no record is judged.
+ * get different values. On Windows it is one installation, across reboots: a
+ * reboot ends every process, so a PID recorded before it is either dead or
+ * reused by a process that started later, and the prover tells those apart. When the space cannot be read, no record is judged.
  * A redeploy onto another host or namespace also never matches; such records
  * keep their original deadlines.
  */
@@ -72,8 +93,12 @@ function processSpaceHash(): string {
       const bootSession = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
         encoding: "utf8", timeout: 1_500, maxBuffer: 4_096, windowsHide: true,
       }).trim().toLowerCase();
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootSession)) return UNKNOWN_PROCESS_SPACE;
+      if (!UUID_PATTERN.test(bootSession)) return UNKNOWN_PROCESS_SPACE;
       parts.push(bootSession);
+    } else if (process.platform === "win32") {
+      const machineGuid = readWindowsMachineGuid();
+      if (!UUID_PATTERN.test(machineGuid)) return UNKNOWN_PROCESS_SPACE;
+      parts.push(machineGuid);
     } else {
       return UNKNOWN_PROCESS_SPACE;
     }
