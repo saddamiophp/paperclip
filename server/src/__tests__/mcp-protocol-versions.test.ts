@@ -155,6 +155,9 @@ describe("MCP protocol negotiation (Streamable HTTP)", () => {
     const call = mcpHttpRequestInit(modernHeaders, { id: 1, method: "tools/call", params: { name: "lookup", arguments: {} } });
     expect(modern.requests[0]!.body.params._meta[META_CAPABILITIES].extensions).toEqual({ ...MCP_APPS_CLIENT_CAPABILITY, ...MCP_SKILLS_CLIENT_CAPABILITY });
     expect(JSON.parse(call.body).params._meta[META_CAPABILITIES].extensions).toEqual({ ...MCP_APPS_CLIENT_CAPABILITY, ...MCP_SKILLS_CLIENT_CAPABILITY });
+    // A call no person can complete in a view does not offer one.
+    const unattended = mcpHttpRequestInit(modernHeaders, { id: 2, method: "tools/call", params: { name: "lookup", arguments: {} } }, { declareApps: false });
+    expect(JSON.parse(unattended.body).params._meta[META_CAPABILITIES].extensions).toEqual(MCP_SKILLS_CLIENT_CAPABILITY);
     const legacy = legacyServer();
     await initializeMcpHttpSession({ requestId: "apps-legacy", send: (init) => legacy.handle("", init) });
     const initialize = legacy.requests.find((request) => request.method === "initialize")!;

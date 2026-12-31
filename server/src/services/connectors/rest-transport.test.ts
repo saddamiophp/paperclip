@@ -1,6 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../errors.js";
-import { createGovernedRestTransport, extractBearerAuthorization, redactorFor, type GovernedRestRequest } from "./rest-transport.js";
+import { createGovernedRestTransport, extractBearerAuthorization, redactorFor, type GovernedRestErrors, type GovernedRestRequest } from "./rest-transport.js";
+
+const errorsFixture: GovernedRestErrors = {
+  credentialMissing: { code: "test_credential_missing", message: "Missing bearer credential." },
+  invalidEndpoint: { code: "test_invalid_endpoint", message: "Unexpected endpoint." },
+  deadlineExceeded: { code: "test_deadline_exceeded", message: "Timed out; inspect before retrying." },
+  inputLimit: { code: "test_input_limit", message: "Request too large." },
+  outputLimit: { code: "test_output_limit", message: "Response too large." },
+  outcomeUnknown: {
+    code: "test_outcome_unknown",
+    transportMessage: (isWrite) => (isWrite ? "Write transport failed." : "Read transport failed."),
+    serverErrorMessage: "Uncertain server error after write.",
+    interruptedMessage: "Response interrupted.",
+    unparseableWriteMessage: "Unreadable response after write.",
+  },
+  invalidResponse: { code: "test_invalid_response", message: "Invalid JSON response." },
+  httpError: (status) => new HttpError(status >= 500 ? 502 : status, `HTTP ${status}`, { code: "test_http_error" }),
+};
 
 function makeTransport(
   request: (url: string, init: RequestInit) => Promise<Response>,
@@ -20,22 +37,7 @@ function makeTransport(
     signal: overrides.signal,
     deadlineAt: overrides.deadlineAt,
     defaultHeaders: { "User-Agent": "Paperclip" },
-    errors: {
-      credentialMissing: { code: "test_credential_missing", message: "Missing bearer credential." },
-      invalidEndpoint: { code: "test_invalid_endpoint", message: "Unexpected endpoint." },
-      deadlineExceeded: { code: "test_deadline_exceeded", message: "Timed out; inspect before retrying." },
-      inputLimit: { code: "test_input_limit", message: "Request too large." },
-      outputLimit: { code: "test_output_limit", message: "Response too large." },
-      outcomeUnknown: {
-        code: "test_outcome_unknown",
-        transportMessage: (isWrite) => (isWrite ? "Write transport failed." : "Read transport failed."),
-        serverErrorMessage: "Uncertain server error after write.",
-        interruptedMessage: "Response interrupted.",
-        unparseableWriteMessage: "Unreadable response after write.",
-      },
-      invalidResponse: { code: "test_invalid_response", message: "Invalid JSON response." },
-      httpError: (status) => new HttpError(status >= 500 ? 502 : status, `HTTP ${status}`, { code: "test_http_error" }),
-    },
+    errors: errorsFixture,
   });
 }
 
@@ -54,6 +56,25 @@ describe("governed REST transport", () => {
         { code: "cred_missing", message: "Reconnect to restore token." },
       ),
     ).toEqual({ authorization: `Bearer ${secret}`, token: secret });
+  });
+
+  it("gives the provider's error headers and body to the connector, and survives an unusable body", async () => {
+    const seen: unknown[] = [];
+    const send = (body: string) => createGovernedRestTransport({
+      headers: { Authorization: "Bearer test-secret-token" }, baseUrl: "https://api.example.test", maxBytes: 1024,
+      request: async () => new Response(body, { status: 403, headers: { "X-Need": "admin=write" } }),
+      errors: {
+        ...errorsFixture,
+        httpError: (status, response) => {
+          seen.push([response?.headers.get("x-need"), response?.body]);
+          return new HttpError(status, "Refused");
+        },
+      },
+    }).send({ path: "/x", method: "PUT" });
+    for (const body of [JSON.stringify({ message: "no" }), "<html>", JSON.stringify("x".repeat(20_000))]) {
+      await expect(send(body)).rejects.toMatchObject({ status: 403 });
+    }
+    expect(seen).toEqual([["admin=write", { message: "no" }], ["admin=write", null], ["admin=write", null]]);
   });
 
   it("redacts exact tokens in nested strings and object keys", () => {

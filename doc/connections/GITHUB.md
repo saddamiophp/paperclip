@@ -240,6 +240,33 @@ It retains GitHub's destructive classification. Read tools include
 Provider references: [MCP toolset configuration](https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md)
 and [workflow dispatch permissions](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
 
+### Repository setup tools
+
+GitHub's MCP server has no tools for branch protection or security features.
+Paperclip adds three to the same connection, sent to `api.github.com` with the
+connection's own credential. They appear after **Refresh actions** and follow the
+same access, review, approval, and audit rules as every other action.
+
+| Action | Risk | Behavior |
+| --- | --- | --- |
+| `github_inspect_repository_setup` | Read | Reports access, branch protection, rules, security features, and workflow permissions. |
+| `github_protect_branch` | Write | Adds branch protection. Keeps everything already set and only makes it stricter. |
+| `github_enable_security_features` | Write | Turns on secret scanning, push protection, Dependabot alerts, or Dependabot security updates. |
+
+Each write reads the setting back and returns `verified`. When GitHub refuses a
+call and names the permission it needs, the error repeats it, for example
+`administration=write`. There is deliberately no action to loosen protection,
+change Actions permissions, or approve a held workflow run. The tools are offered
+only when the connection uses `https://api.githubcopilot.com`.
+
+### Calls made by an agent
+
+GitHub answers `create_pull_request` and `issue_write` with an unsubmitted form
+when the client says it can show MCP Apps. No person is there to submit it during
+an agent run, so Paperclip does not declare MCP Apps for GitHub calls made in a
+run. Ask-first rules still apply before the call. Calls a person makes outside a
+run still declare it.
+
 GitHub response reconciliation reads run status and request identity without
 loading prompts, runtime profiles, results, or log excerpts. Request ownership
 checks still use current company, agent, task, and accepted message provenance.

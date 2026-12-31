@@ -2501,6 +2501,60 @@ rl.on("line", (line) => {
     },
   );
 
+  it("runs an agent's GitHub calls without a form and adds Paperclip's repository actions under the same rules", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const secret = await secretService(db).create(company.id, { name: `GitHub ${randomUUID()}`, provider: "local_encrypted", value: "synthetic-github-token" });
+    const applicationKey = `github-${randomUUID().slice(0, 8)}`;
+    const url = "https://api.githubcopilot.com/mcp/";
+    const remote = await createRemoteMcpTool(db, company.id, {
+      applicationKey, url, toolName: "create_pull_request", connectionConfig: { sourceTemplateKey: "github", mcpProtocolVersion: "2026-07-28" },
+      credentialSecretRefs: [{ secretId: secret.id, configPath: "oauth.access_token", versionSelector: "latest" }],
+    });
+    const [inspect] = await db.insert(toolCatalogEntries).values({
+      ...remote.catalogEntry, id: randomUUID(), name: `inspect-${randomUUID()}`, toolName: "github_inspect_repository_setup",
+      riskLevel: "read", isReadOnly: true, isWrite: false,
+      inputSchema: { type: "object", properties: { owner: { type: "string" }, repo: { type: "string" } } },
+    }).returning();
+    const other = await createRemoteMcpTool(db, company.id, { toolName: "other_write", connectionConfig: { mcpProtocolVersion: "2026-07-28" } });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+
+    const uiDeclared: Record<string, boolean> = {};
+    const restCalls: string[] = [];
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async (target, init) => {
+      if (new URL(String(target)).origin === "https://api.github.com") {
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer synthetic-github-token");
+        restCalls.push(`${init.method} ${new URL(String(target)).pathname}`);
+        return new URL(String(target)).pathname === "/repos/acme/site"
+          ? Response.json({ full_name: "acme/site", default_branch: "main", permissions: { admin: true } })
+          : Response.json({ message: "Not Found" }, { status: 404 });
+      }
+      const body = JSON.parse(String(init.body)) as { id: string; method: string; params?: { name?: string; _meta?: Record<string, any> } };
+      if (body.method === "server/discover") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } });
+      }
+      uiDeclared[body.params!.name!] = Boolean(body.params!._meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions?.["io.modelcontextprotocol/ui"]);
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } });
+    } });
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tools = await gateway.listToolsForSession(session.token);
+    const call = (connectionId: string, toolName: string, parameters: Record<string, unknown>) => gateway.executeTool({
+      sessionToken: session.token, parameters,
+      tool: tools.find((item) => item.connectionId === connectionId && item.name.replaceAll("-", "_").includes(toolName))!.name,
+    });
+    expect((await call(remote.connection.id, "create_pull_request", { key: "a", value: "b" })).status).toBe("completed");
+    expect((await call(other.connection.id, "other_write", { key: "a", value: "b" })).status).toBe("completed");
+    expect(uiDeclared).toEqual({ create_pull_request: false, other_write: true });
+
+    const inspected = await call(remote.connection.id, "github_inspect_repository_setup", { owner: "acme", repo: "site" });
+    expect(inspected.status).toBe("completed");
+    expect(JSON.stringify(inspected.result)).toContain("accountIsAdmin");
+    expect(restCalls).toContain("GET /repos/acme/site");
+    const recorded = await db.select().from(toolInvocations).where(eq(toolInvocations.catalogEntryId, inspect!.id));
+    expect(recorded).toHaveLength(1);
+  });
+
   it("acts as the person who opened a session and never uses another member's personal grant", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

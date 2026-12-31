@@ -40,7 +40,7 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueService } from "./issues.js";
 import { documentService } from "./documents.js";
-import { formatRequirements, formatTestCases, handoffBrief } from "./factory-generation-prompts.js";
+import { formatRequirements, formatTestCases, handoffBrief, infrastructureOperationsInstructions } from "./factory-generation-prompts.js";
 import {
   evaluateCondition,
   planReadiness,
@@ -439,6 +439,7 @@ export function factoryWorkflowEngine(db: Db, deps: FactoryWorkflowEngineDeps = 
       const description = [
         node.config.instructions,
         ...(handoff ? ["", handoffBrief(handoff)] : []),
+        ...(node.config.role === "devops" ? ["", infrastructureOperationsInstructions()] : []),
         "",
         "---",
         `Factory workflow: ${this.definition.name} (v${this.execution.workflowVersion})`,

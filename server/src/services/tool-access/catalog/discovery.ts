@@ -9,6 +9,7 @@ import { oauthConfig } from "../oauth/metadata.js";
 import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
+import { companionToolsFor } from "../../connectors/companion-tools.js";
 import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
 import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
@@ -693,7 +694,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       }
     }
     if (connection.transport === "mcp_remote")
-      return remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, listOptions);
+      return [...await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, listOptions), ...companionToolsFor(connection)];
     if (connection.transport !== "local_stdio") {
       throw unsupportedToolConnectionTransport();
     }

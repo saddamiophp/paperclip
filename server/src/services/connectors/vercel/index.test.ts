@@ -37,7 +37,7 @@ describe("Vercel deployment connector", () => {
     expect(isVercelConnection({ transport: "rest_api", config: { ...config, url: `${VERCEL_API_URL}/?teamId=team_other` } })).toBe(false);
     expect(isVercelConnection({ transport: "mcp_remote", config })).toBe(false);
     expect(isVercelConnection({ transport: "rest_api", config: { ...config, url: "https://evil.invalid" } })).toBe(false);
-    expect(VERCEL_TOOLS).toHaveLength(17);
+    expect(VERCEL_TOOLS).toHaveLength(20);
     for (const tool of VERCEL_TOOLS) {
       const entry = { toolName: tool.name, versionHash: descriptorHash(tool, vercelRisk(tool.name)), schemaHash: stableHash(tool.inputSchema), riskLevel: vercelRisk(tool.name) };
       expect(isCurrentVercelCatalogEntry(entry)).toBe(true);
@@ -92,6 +92,46 @@ describe("Vercel deployment connector", () => {
     await expect(vercelClient(headers, request, teamId).invoke("vercel_update_project", { projectId: project.id, settings: { framework: "nextjs" } })).rejects.toMatchObject({ status: 403 });
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0]![1].method).toBe("GET");
+  });
+
+  it("connects a GitHub repository and verifies it on the project", async () => {
+    let link: unknown;
+    const request = vi.fn<VercelRequest>(async (_url, init) => {
+      if (init.method === "POST") link = { type: "github", org: "Acme", repo: "portfolio", productionBranch: "main" };
+      return json({ ...project, link });
+    });
+    const args = { projectId: project.id, repository: "acme/portfolio" };
+    const client = vercelClient(headers, request, teamId);
+    const connected = { type: "github", repository: "Acme/portfolio", productionBranch: "main" };
+    expect(await client.invoke("vercel_connect_git_repository", args)).toEqual({ projectId: project.id, changed: true, verified: true, connected });
+    const [url, init] = request.mock.calls[1]!;
+    expect(new URL(url).pathname).toBe(`/v9/projects/${project.id}/link`);
+    expect(JSON.parse(String(init.body))).toEqual({ type: "github", repo: "acme/portfolio" });
+    // Repeating it changes nothing; a different repository is never replaced.
+    expect(await client.invoke("vercel_connect_git_repository", args)).toMatchObject({ changed: false, verified: true });
+    await expect(client.invoke("vercel_connect_git_repository", { ...args, repository: "acme/other" })).rejects.toMatchObject({ details: { code: "vercel_repository_already_connected" } });
+    expect(await client.invoke("vercel_get_git_repository", { projectId: project.id })).toEqual({ projectId: project.id, connected });
+    expect(request.mock.calls.filter(([, call]) => call.method === "POST")).toHaveLength(1);
+  });
+
+  it.each([
+    [{ code: "repo_not_found", message: "raw" }, 400, "vercel_github_app_required", "github.com/apps/vercel"],
+    [{ code: "bad_request", action: "Install GitHub App" }, 400, "vercel_github_app_required", "account owner"],
+    [{ code: "bad_request", action: "Add a Login Connection" }, 400, "vercel_github_login_required", "Authentication"],
+  ])("explains which owner authorization is missing for %j", async (error, status, code, text) => {
+    const { client } = fixture(() => json({ error }, status));
+    await expect(client.invoke("vercel_connect_git_repository", { projectId: project.id, repository: "acme/portfolio" }))
+      .rejects.toMatchObject({ status: 403, details: { code }, message: expect.stringContaining(text) });
+  });
+
+  it("reads the latest build log lines in time order", async () => {
+    const { client, request } = fixture(() => json([
+      { type: "stderr", created: 2, payload: { text: `failed ${token}` } }, { type: "stdout", created: 1, text: "building" }, { type: "delimiter", created: 3 },
+    ]));
+    expect(await client.invoke("vercel_get_deployment_logs", { projectId: project.id, deploymentId: deployment.id })).toEqual({
+      deploymentId: deployment.id, lines: [{ type: "stdout", at: 1, text: "building" }, { type: "stderr", at: 2, text: "failed [REDACTED]" }],
+    });
+    expect(Object.fromEntries(new URL(request.mock.calls.at(-1)![0]).searchParams)).toMatchObject({ direction: "backward", follow: "0", limit: "100" });
   });
 
   it.each([undefined, "preview"])("deploys inline files with target %s after verifying a previous deployment exists", async (target) => {

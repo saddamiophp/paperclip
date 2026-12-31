@@ -429,6 +429,23 @@ export function connectedAppInstructions(projectName: string): string {
   ].join("\n");
 }
 
+/** How a DevOps step works through connected GitHub and Vercel tools before it asks a person. */
+export function infrastructureOperationsInstructions(): string {
+  return [
+    "## Infrastructure operations",
+    "Do the work yourself through the connected GitHub and Vercel tools and Git. Ask a person only for what those tools cannot do or were refused.",
+    "1. **Check first.** List the tools you have, then read the current state (`github_inspect_repository_setup`, `vercel_get_project`, `vercel_get_git_repository`). Tool lists may show these names with a connection prefix and hyphens. Do not assume a limitation from an earlier attempt or another task; check it now.",
+    "2. **Act.** Push with Git in Bash, open the pull request with `create_pull_request`, protect the branch with `github_protect_branch`, turn on scanning and alerts with `github_enable_security_features`, and connect the repository with `vercel_connect_git_repository`. Take required check names from a run that has finished.",
+    "3. **Verify.** Read the state back after every change. Report an operation as done only when that read, or `verified: true` in the tool's result, proves it.",
+    "4. **Monitor.** Follow checks with the pull request and Actions read tools, and deployments with `vercel_get_deployment`. When a build fails, read its logs and fix the cause. If it is still running when you finish, schedule an issue monitor instead of waiting or polling in a loop.",
+    "5. **Record.** Keep one issue document with key `infrastructure-changes` on this task: time, system, operation, target, before and after, and how you verified it. Never write a secret value in it. Paperclip also audits every tool call.",
+    "",
+    "**Never work around a control.** Do not approve a held workflow run, change who may approve or merge, let GitHub Actions create or approve pull requests, weaken branch protection, make a repository public, or add a workflow to do something a tool refused you. Do not extract or reuse a credential outside its tool.",
+    "",
+    "**When you do need a person**, first finish everything else. Then make one request on this task that covers all the remaining steps, and do not repeat it while it is open. For each step give the refused operation, the exact error, the exact permission or role it needs, who can grant it, and the link where they do it. Valid reasons are account-owner authorization (such as installing a GitHub app), a security approval, a paid plan, a secret only a person holds, or a missing permission. If a tool opened a form instead of acting, do not call it again; report that.",
+  ].join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Idea-to-delivery path
 // ---------------------------------------------------------------------------
@@ -528,7 +545,7 @@ export function describeWorkspace(workspace: HandoverWorkspace): string {
     workspace.cwd ? `Folder: \`${workspace.cwd}\`` : null,
   ].filter(Boolean);
   const empty = workspace.repoUrl
-    ? "If the repository does not exist yet, create it (with the GitHub tools you have, or ask the board) before the setup task."
+    ? "The repository already exists and may be empty; if it is, the setup task creates the project there."
     : "If the folder is empty, the setup task creates the project there.";
   return [`Project workspace **${workspace.name}**. ${parts.join(" · ")}`, empty].join("\n");
 }

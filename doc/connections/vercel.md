@@ -79,7 +79,8 @@ No Vercel OAuth application registration is needed for the access-token method.
 Use an account and team where deployments are authorized and select that team
 when creating the token. Vercel plan limits, role restrictions, repository access
 and usage billing still apply. GitHub deployments need the repository available
-to Vercel; this connector does not install or authorize Vercel's GitHub integration.
+to Vercel. `connect_git_repository` connects one that Vercel's GitHub app can already
+access; installing or authorizing that app stays with the GitHub account owner.
 
 To revoke, delete the token in Vercel account settings and remove the connection
 in Paperclip. A retained Paperclip grant cannot make a revoked token usable.
@@ -98,6 +99,9 @@ All names below have the `vercel_` prefix.
 | Deploy | `create_deployment` | Write |
 | Environment metadata | `list_environment_variables` | Read |
 | Set environment variables | `upsert_environment_variable` | Write |
+| Connected repository | `get_git_repository` | Read |
+| Connect a GitHub repository | `connect_git_repository` | Write |
+| Build logs | `get_deployment_logs` | Read |
 | Domain inventory | `list_domains` | Read |
 | Attach/verify owned domains | `add_domain`, `verify_domain` | Write |
 | Cleanup and interruption | `delete_project`, `delete_deployment`, `cancel_deployment`, `delete_environment_variable`, `remove_domain` | Destructive |
@@ -140,6 +144,12 @@ directories and Node version. Deployment settings fall back to the selected
 project's current settings, including for a first deployment. Other provider
 settings remain available in Vercel's dashboard.
 
+`connect_git_repository` refuses to replace a different repository and reads the
+project back to verify the link. It calls `POST /v9/projects/{id}/link`, the
+endpoint Vercel's CLI uses; Vercel's REST reference does not document it. When the
+GitHub app or a GitHub login is missing, the error says what the owner must do.
+These three actions have fixture coverage only and were not live-tested.
+
 Environment writes use `secretValue`, a redacted audit field, and explicit
 `target` values (`preview`, `production`, `development`). They default to encrypted
 provider storage. `sensitive` supports preview/production only. Metadata reads set
@@ -149,7 +159,7 @@ Changed environment variables apply to subsequent deployments.
 
 ## Validation and remaining proof
 
-Acceptance criteria: actionable setup; vaulted token; 17 reviewed tools; safe
+Acceptance criteria: actionable setup; vaulted token; 20 reviewed tools; safe
 team/project reads; a policy-governed preview deployment and configuration write;
 cross-company, foreign-team and foreign-project rejection; reconnect and removal;
 and no token or environment value in responses/audit.

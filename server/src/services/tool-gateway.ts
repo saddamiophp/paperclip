@@ -24,6 +24,8 @@ import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApproved
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
+import { companionClientFor } from "./connectors/companion-tools.js";
+import { isGitHubToolConnection } from "./connectors/github/index.js";
 import type { runPromptInjectionProvider } from "./prompt-injection-provider.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -656,6 +658,8 @@ type RemoteHttpExecutionResult = {
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
   execution?: RemoteHttpExecutionAudit;
+  /** The provider was told no view is available, so the call has none to show. */
+  withoutAppView?: boolean;
 };
 
 type RemoteHttpExecutionAudit = {
@@ -8409,13 +8413,17 @@ export function createToolGatewayService(
     }
     const grant = await resolveConnectionGrant(session, connection);
     const restConnector = restConnectorFor(connection);
-    if (restConnector) {
+    const companionClient = companionClientFor(connection, entry.toolName);
+    if (restConnector || companionClient) {
       const budgetMs = Math.min(ms, 30_000);
       const deadlineAt = Date.now() + budgetMs;
       const signal = AbortSignal.timeout(budgetMs);
-      const client = restConnector.client(connection, await resolveCredentialHeaders(session, connection, grant),
-        (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
-          : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()), signal, deadlineAt);
+      const credentialHeaders = await resolveCredentialHeaders(session, connection, grant);
+      const request = (url: string, init: RequestInit) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
+        : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions());
+      const client = restConnector
+        ? restConnector.client(connection, credentialHeaders, request, signal, deadlineAt)
+        : companionClient!(credentialHeaders, request, signal, deadlineAt);
       const data = await client.invoke(entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
@@ -8446,6 +8454,10 @@ export function createToolGatewayService(
       && (!workspaceTarget || !isGoogleWorkspaceToolGranted(entry.toolName, googleWorkspaceGrantedScopes(grant)))) {
       throw new ToolGatewayHttpError(403, "This Google action needs a permission you have not granted. Reconnect Google Workspace to change access.", "oauth_insufficient_scope");
     }
+    // GitHub answers a write with an unsubmitted form when the client can show
+    // views, so an agent's own call would never run. Paperclip's access and
+    // Ask-first rules already decided this call; a person's view still submits.
+    const withoutAppView = session.runId !== null && isGitHubToolConnection(connection);
     const endpoint = workspaceTarget?.serverUrl ?? await resolvedRemoteEndpoint(session, connection, grant);
     const upstreamToolName = workspaceTarget?.upstreamName ?? entry.toolName;
     // Method-defined headers are trusted catalog configuration. Treat them as
@@ -8767,6 +8779,7 @@ export function createToolGatewayService(
           progressToken: progressReporter?.token,
           // A person can answer the app's form questions in the task chat.
           elicitationForm: Boolean(elicitationCall),
+          declareApps: !withoutAppView,
           declareClientCredentials: usesClientCredentials(connection),
         }),
         redirect: "manual",
@@ -9237,7 +9250,7 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution, ...(withoutAppView ? { withoutAppView } : {}) };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -14464,7 +14477,7 @@ export function createToolGatewayService(
         // the row to failed, and emits — an earlier success emit would make one
         // execution report both outcomes.
         void emitConnectionInvoked(db, invocationId);
-        if (connectedMcpExecution) {
+        if (connectedMcpExecution && !connectedMcpExecution.withoutAppView) {
           await recordMcpAppView(db, {
             session,
             tool,

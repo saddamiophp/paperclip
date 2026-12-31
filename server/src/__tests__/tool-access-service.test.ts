@@ -18138,6 +18138,8 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(connected.catalog).toEqual(expect.arrayContaining([
       expect.objectContaining({ toolName: "actions_list", riskLevel: "read" }),
       expect.objectContaining({ toolName: "actions_run_trigger", riskLevel: "destructive" }),
+      expect.objectContaining({ toolName: "github_inspect_repository_setup", riskLevel: "read" }),
+      expect.objectContaining({ toolName: "github_protect_branch", riskLevel: "write" }),
     ]));
 
     const setupRequestCount = fetchMock.mock.calls.length;

@@ -12,6 +12,11 @@ const projectFields = ["id", "name", "accountId", "framework", "buildCommand", "
 const deploymentFields = ["id", "uid", "name", "projectId", "url", "readyState", "state", "target", "createdAt", "created", "buildingAt", "ready", "errorCode"];
 const envFields = ["id", "key", "type", "target", "gitBranch", "createdAt", "updatedAt"];
 const domainFields = ["name", "apexName", "projectId", "verified", "verification", "gitBranch", "redirect", "redirectStatusCode"];
+const linkedRepository = (project: unknown) => {
+  const link = record(record(project).link);
+  if (typeof link.type !== "string") return null;
+  return { type: link.type, repository: link.org && link.repo ? `${link.org}/${link.repo}` : link.repo ?? null, productionBranch: link.productionBranch ?? null };
+};
 const pagination = (value: unknown) => pick(record(value).pagination, ["count", "next", "prev"]);
 function collection(value: Record<string, unknown>, key: string): unknown[] {
   if (!Array.isArray(value[key])) throw failure(502, "vercel_invalid_response", "Vercel returned an invalid response.");
@@ -44,7 +49,17 @@ export function vercelClient(headers: Record<string, string>, request: VercelReq
         unparseableWriteMessage: "Vercel returned an unreadable response after the write was submitted. Inspect its state before retrying.",
       },
       invalidResponse: { code: "vercel_invalid_response", message: "Vercel returned an invalid response." },
-      httpError: (responseStatus) => {
+      httpError: (responseStatus, response) => {
+        const refusal = record(record(response?.body).error);
+        if (refusal.action === "Install GitHub App" || refusal.code === "repo_not_found") {
+          return failure(403, "vercel_github_app_required", "Vercel's GitHub app cannot access this repository. The GitHub account owner must install or approve it for the repository at https://github.com/apps/vercel, then retry.");
+        }
+        if (refusal.action === "Add a Login Connection") {
+          return failure(403, "vercel_github_login_required", "The Vercel account that owns this access token has no GitHub login connection. Its owner must add GitHub under Vercel Account Settings > Authentication, then retry.");
+        }
+        if (refusal.code === "repo_links_exceeded_limit") {
+          return failure(409, "vercel_repository_limit", "This repository is connected to the maximum number of Vercel projects for the team's plan.");
+        }
         const status = [400, 401, 402, 403, 404, 409, 422, 429].includes(responseStatus) ? responseStatus : 502;
         return failure(status, "vercel_request_failed", status === 401 || status === 403
           ? "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect."
@@ -178,6 +193,26 @@ export function vercelClient(headers: Record<string, string>, request: VercelReq
         result = { domains: collection(value, "domains").map(item => pick(item, domainFields)), pagination: pagination(value) }; break;
       }
       case "vercel_add_domain": result = pick(await send(`/v10/projects/${encodeURIComponent(projectId)}/domains`, "POST", { name: args.domain, ...(args.gitBranch ? { gitBranch: args.gitBranch } : {}) }), domainFields); break;
+      case "vercel_get_git_repository": result = { projectId, connected: linkedRepository(project) }; break;
+      case "vercel_connect_git_repository": {
+        const wanted = String(args.repository).toLowerCase();
+        const matches = (link: ReturnType<typeof linkedRepository>) => link?.type === "github" && String(link.repository).toLowerCase() === wanted;
+        const current = linkedRepository(project);
+        if (matches(current)) { result = { projectId, changed: false, verified: true, connected: current }; break; }
+        if (current) throw failure(409, "vercel_repository_already_connected", "This project is connected to another repository. A person must disconnect it in Vercel first.");
+        await send(`${projectPath}/link`, "POST", { type: "github", repo: args.repository });
+        const connected = linkedRepository(assertProject(await send(projectPath), projectId));
+        result = { projectId, changed: true, verified: matches(connected), connected }; break;
+      }
+      case "vercel_get_deployment_logs": {
+        await getDeployment(projectId, deploymentId);
+        const events = await send(`/v3/deployments/${encodeURIComponent(deploymentId)}/events`, "GET", undefined, { direction: "backward", follow: 0, limit: args.limit ?? 100 });
+        if (!Array.isArray(events)) throw failure(502, "vercel_invalid_response", "Vercel returned an invalid response.");
+        result = { deploymentId, lines: events.map(item => {
+          const event = record(item), payload = record(event.payload);
+          return { type: event.type, at: event.created ?? event.date ?? payload.date, text: String(event.text ?? payload.text ?? "").slice(0, 2000) };
+        }).filter(line => line.text).sort((a, b) => Number(a.at ?? 0) - Number(b.at ?? 0)) }; break;
+      }
       case "vercel_verify_domain": result = pick(await send(`/v9/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(String(args.domain))}/verify`, "POST", {}), domainFields); break;
       case "vercel_remove_domain": await send(`/v9/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(String(args.domain))}`, "DELETE"); result = { removed: true, domain: args.domain }; break;
     }

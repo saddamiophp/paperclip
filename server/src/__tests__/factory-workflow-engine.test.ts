@@ -325,4 +325,20 @@ describeEmbeddedPostgres("factory workflow engine", () => {
     expect(openFindings).not.toContain("SEC-002");
     expect(task!.description).toContain("Reporting security findings");
   });
+
+  it.each([["devops", true], ["developer", false]] as const)("gives a %s task infrastructure instructions: %s", async (role, expected) => {
+    const [company] = await db.insert(companies).values({ name: `Ops ${role}`, issuePrefix: `O${randomUUID().slice(0, 6).toUpperCase()}` }).returning();
+    const definition = deliveryWorkflow();
+    const build = definition.nodes.find((node) => node.id === "build")!;
+    if (build.type !== "agent_task") throw new Error("Expected the build step");
+    build.config.role = role;
+    const workflow = await modules.workflows.factoryWorkflowService(db).create(company!.id, "user-1", definition);
+    const executions = modules.executions.factoryWorkflowExecutionService(db);
+    await executions.activate(company!.id, workflow.id);
+    const started = await executions.startManual(company!.id, workflow.id, "user-1", {});
+    await modules.engine.factoryWorkflowEngine(db).advanceDue();
+    const row = (await executions.read(company!.id, workflow.id, started.id)).nodes.find((node) => node.nodeId === "build")!;
+    const [task] = await db.select().from(issues).where(eq(issues.id, row.issueId!));
+    expect(task!.description!.includes("## Infrastructure operations")).toBe(expected);
+  });
 });

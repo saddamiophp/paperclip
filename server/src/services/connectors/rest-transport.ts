@@ -3,6 +3,14 @@ import { redactSensitiveText } from "../../redaction.js";
 
 export type GovernedRestRequest = (url: string, init: RequestInit) => Promise<Response>;
 
+/** A refused response. The body is provider text: match it, never echo it. */
+export interface GovernedErrorResponse {
+  headers: Headers;
+  body: unknown;
+}
+
+const MAX_ERROR_BYTES = 16 * 1024;
+
 export interface GovernedRestErrors {
   credentialMissing: { code: string; message: string; pattern?: RegExp };
   invalidEndpoint: { code: string; message: string };
@@ -17,7 +25,7 @@ export interface GovernedRestErrors {
     unparseableWriteMessage: string;
   };
   invalidResponse: { code: string; message: string };
-  httpError: (status: number) => HttpError;
+  httpError: (status: number, response?: GovernedErrorResponse) => HttpError;
 }
 
 export interface GovernedRestTransportOptions {
@@ -123,6 +131,30 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
     }
   }
 
+  /** Best effort: an unreadable or oversized error body never hides the status. */
+  async function readErrorBody(response: Response): Promise<unknown> {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    try {
+      reader = response.body?.getReader();
+      if (!reader) return null;
+      const open = reader;
+      for (;;) {
+        const part = await withinDeadline(() => open.read());
+        if (part.done) break;
+        length += part.value.byteLength;
+        if (length > MAX_ERROR_BYTES) return null;
+        chunks.push(part.value);
+      }
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      return null;
+    } finally {
+      void (reader ?? response.body)?.cancel().catch(() => {});
+    }
+  }
+
   async function send(sendOptions: GovernedSendOptions): Promise<GovernedRestResponse> {
     const method = sendOptions.method ?? "GET";
     const isWrite = method !== "GET";
@@ -205,13 +237,13 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
     }
 
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
       if (isWrite && (response.status >= 500 || response.status === 408)) {
+        void response.body?.cancel().catch(() => {});
         throw new HttpError(502, errors.outcomeUnknown.serverErrorMessage, {
           code: errors.outcomeUnknown.code,
         });
       }
-      throw errors.httpError(response.status);
+      throw errors.httpError(response.status, { headers: response.headers, body: await readErrorBody(response) });
     }
 
     if (response.status === 204 || !response.body) {
