@@ -82,6 +82,13 @@ export function parsePorcelainZ(status: string) {
   return changed;
 }
 
+/** False only for a readable repository with an unborn HEAD and no refs. */
+async function hasAnyRef(cwd: string) {
+  const refs = await execFile("git", ["-C", cwd, "for-each-ref", "--count=1"], gitOptions);
+  if (refs.stdout.trim()) return true;
+  return execFile("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", "HEAD"], gitOptions).then(() => true, () => false);
+}
+
 /** Seed from committed objects, never from a possibly changing old directory.
  * --no-local also prevents shared objects/hardlinks and copied Git authority.
  * The caller authorizes the source before calling this function. */
@@ -121,13 +128,23 @@ export async function materializeFreshWorkspaceSeed(input: {
       });
     let commit: string | null = null;
     if (probe) {
-      const ref = input.baseRef || "HEAD";
-      const resolved = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], gitOptions);
-      commit = resolved.stdout.trim();
-      if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
-      await execFile("git", ["clone", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
-      await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
-      await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
+      // A repository without any commit has no ref to seed from. The first
+      // attempt accepts it, so a retry must too.
+      const empty = !await hasAnyRef(input.sourceCwd);
+      if (!empty) {
+        const ref = input.baseRef || "HEAD";
+        const resolved = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], gitOptions);
+        commit = resolved.stdout.trim();
+        if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
+      }
+      // Attempt directories are deep enough that Git's own files pass the
+      // 260-character Windows limit. Set for the clone and saved in it, so later commands
+      // there have it too; other platforms ignore it.
+      await execFile("git", ["-c", "core.longpaths=true", "clone", "-c", "core.longpaths=true", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
+      if (commit) {
+        await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
+        await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
+      }
       // The old local directory is not a publication target for this attempt.
       await execFile("git", ["-C", staging, "remote", "remove", "origin"], gitOptions);
       if (input.repoUrl) await execFile("git", ["-C", staging, "remote", "add", "origin", input.repoUrl], gitOptions);

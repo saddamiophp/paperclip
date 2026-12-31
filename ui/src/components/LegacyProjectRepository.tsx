@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ProjectWorkspace } from "@paperclipai/shared";
+import { githubRepositoryUrlProblem, type ProjectWorkspace } from "@paperclipai/shared";
 import { Link } from "lucide-react";
 import { projectsApi } from "@/api/projects";
 import { describeError } from "@/api/errors";
@@ -15,6 +15,8 @@ export function LegacyProjectRepository({ workspace, projectRef }: { workspace: 
   const save = useMutation({
     mutationFn: async () => {
       const repoUrl = draft?.trim() || null;
+      const problem = repoUrl ? githubRepositoryUrlProblem(repoUrl) : null;
+      if (problem) throw new Error(problem);
       if (!repoUrl && !workspace.cwd && !workspace.remoteWorkspaceRef) return projectsApi.removeWorkspace(workspace.projectId, workspace.id);
       return projectsApi.updateWorkspace(workspace.projectId, workspace.id, { repoUrl });
     },

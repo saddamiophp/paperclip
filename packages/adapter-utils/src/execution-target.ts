@@ -1852,6 +1852,13 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
   };
 }
 
+/** Git Bash reads PATH inside a script as POSIX paths separated by colons. */
+export function windowsPathToShellPath(value: string): string {
+  return value.split(";").map((entry) => entry.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean)
+    .map((entry) => entry.replace(/\\/g, "/").replace(/^([A-Za-z]):(?=\/|$)/, (_match, drive: string) => `/${drive.toLowerCase()}`))
+    .join(":");
+}
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
@@ -1862,7 +1869,9 @@ export async function prepareGitHubOperationLaunchers(input: {
   const directory = githubOperationLauncherDirectory(input);
   const configDirectory = path.posix.join(directory, "gh-config");
   const basePath = await githubOperationLauncherBasePath(remote, input.env);
-  const managedPath = basePath ? `${directory}:${basePath}` : directory;
+  const localWindows = !remote && process.platform === "win32";
+  const managedPath = basePath ? `${directory}${localWindows ? ";" : ":"}${basePath}` : directory;
+  const profilePath = localWindows ? windowsPathToShellPath(managedPath) : managedPath;
   // Login shells may reorder PATH through /etc/profile or path_helper. Restore
   // the managed launchers after startup without loading a host user's profile.
   // Empty merge overrides clear host identity before launch, but Git treats
@@ -1871,7 +1880,7 @@ export async function prepareGitHubOperationLaunchers(input: {
   const clearEmptyGitIdentity = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]
     .map((key) => `if [ -z "\${${key}-}" ]; then unset ${key}; fi\n`)
     .join("");
-  const profile = `export PATH=${shellQuote(managedPath)}\n${clearEmptyGitIdentity}`;
+  const profile = `export PATH=${shellQuote(profilePath)}\n${clearEmptyGitIdentity}`;
   const files: Record<string, string> = Object.fromEntries([
     // Remote launchers live beneath the checkout. Pin their own package scope
     // so an enclosing project's "type": "module" cannot reinterpret require().

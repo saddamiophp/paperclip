@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { FolderGit2, FolderOpen } from "lucide-react";
+import { githubRepositoryUrlProblem } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,6 +13,8 @@ type Kind = "folder" | "repository";
 /** owner/name becomes a GitHub URL; a full https or ssh URL is kept as typed. */
 export function normalizeRepository(value: string): { url: string } | { error: string } {
   const text = value.trim().replace(/\/+$/, "");
+  const problem = githubRepositoryUrlProblem(text);
+  if (problem) return { error: problem };
   if (/^https?:\/\/\S+$/i.test(text) || /^git@[^:\s]+:\S+$/i.test(text)) return { url: text };
   if (/^[\w.-]+\/[\w.-]+$/.test(text)) return { url: `https://github.com/${text.replace(/\.git$/i, "")}` };
   return { error: "Use owner/name (for example acme/todo-web-app) or the repository's full URL." };
@@ -110,7 +113,7 @@ export function FactoryWorkspaceSetup({ companyId, projectId, state, onSaved }: 
         </label>
       ) : (
         <label className="block space-y-1 text-xs text-muted-foreground">
-          Repository: owner/name or the full URL (if it does not exist yet, the agents create it)
+          Repository: owner/name or the full URL (it must already exist; an empty one is fine)
           <Input value={repository} onChange={(event) => setRepository(event.target.value)} placeholder="acme/todo-web-app" aria-label="Repository" />
         </label>
       )}

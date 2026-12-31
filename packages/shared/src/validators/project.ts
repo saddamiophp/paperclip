@@ -49,11 +49,30 @@ export const projectWorkspaceRuntimeConfigSchema = z.object({
 const projectWorkspaceSourceTypeSchema = z.enum(["local_path", "git_repo", "remote_managed", "non_git_path"]);
 const projectWorkspaceVisibilitySchema = z.enum(["default", "advanced"]);
 
+/**
+ * Why a URL cannot be cloned as a GitHub repository, or null when it can or the
+ * host is not GitHub. A profile address such as https://github.com/acme parses
+ * as a URL but fails every checkout.
+ */
+export function githubRepositoryUrlProblem(value: string): string | null {
+  let url: URL;
+  try { url = new URL(value.trim()); } catch { return null; }
+  if (!/^(www\.)?github\.com$/i.test(url.hostname)) return null;
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (parts.length === 2) return null;
+  return parts.length < 2
+    ? "This GitHub address has no repository name. Use https://github.com/owner/repository."
+    : "Use the repository's main address, https://github.com/owner/repository, without a branch or file path.";
+}
+
 const projectWorkspaceFields = {
   name: z.string().min(1).optional(),
   sourceType: projectWorkspaceSourceTypeSchema.optional(),
   cwd: z.string().min(1).optional().nullable(),
-  repoUrl: z.string().url().optional().nullable(),
+  repoUrl: z.string().url().superRefine((value, ctx) => {
+    const problem = githubRepositoryUrlProblem(value);
+    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+  }).optional().nullable(),
   repoRef: z.string().optional().nullable(),
   defaultRef: z.string().optional().nullable(),
   visibility: projectWorkspaceVisibilitySchema.optional(),

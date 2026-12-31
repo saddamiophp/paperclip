@@ -402,6 +402,7 @@ export {
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
+  githubRepositoryUrlProblem,
   updateProjectWorkspaceSchema,
   projectExecutionWorkspacePolicySchema,
   projectWorkspaceRuntimeConfigSchema,
